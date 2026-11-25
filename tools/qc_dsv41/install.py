@@ -38,6 +38,7 @@ for patch_name in (
     "v41_thinking_budget_types.patch",
     "v41_staged_writes.patch",
     "v41_draft_graph_config.patch",
+    "v41_deferred_reasons.patch",
 ):
     subprocess.run(
         [

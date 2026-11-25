@@ -1,0 +1,135 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1020,9 +1020,9 @@
+                 step_skipped_waiting: deque[Request] = deque()
+                 step_skipped_kv_holding: deque[Request] = deque()
+ 
+-                def skip_request(from_queue: RequestQueue) -> None:
++                def skip_request(from_queue: RequestQueue, reason: str) -> None:
+                     request_to_skip = from_queue.pop_request()
+-                    self.deferred_waiting.add(request_to_skip)
++                    self._record_deferred_waiting(request_to_skip, reason)
+                     if self._holds_kv_blocks(request_to_skip):
+                         step_skipped_kv_holding.appendleft(request_to_skip)
+                     else:
+@@ -1047,12 +1047,17 @@
+                         scheduling_prefill is not None
+                         and is_prefill(request) != scheduling_prefill
+                     ):
+-                        skip_request(request_queue)
++                        reason = (
++                            "blocked_inflight_request"
++                            if request_id in blocked_request_ids
++                            else "scheduler_prefill_phase"
++                        )
++                        skip_request(request_queue, reason)
+                         continue
+ 
+                     ready_to_schedule = self._handle_blocked_waiting_request(request)
+                     if not ready_to_schedule:
+-                        skip_request(request_queue)
++                        skip_request(request_queue, request.status.name.lower())
+                         continue
+ 
+                     if (
+@@ -1062,7 +1067,7 @@
+                         # Deliverable stale output still in flight: resuming now
+                         # could resample a position that output later delivers.
+                         # It drains within the pipeline depth.
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "stale_output_inflight")
+                         continue
+ 
+                     # Check that adding the request still respects the max_loras constraint.
+@@ -1075,7 +1080,7 @@
+                         )
+                     ):
+                         # Scheduling would exceed max_loras, skip.
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "lora_limit")
+                         continue
+ 
+                     if gate_enabled and gate_prefill_done:
+@@ -1119,7 +1124,7 @@
+                                 # The request cannot be scheduled because
+                                 # the KVConnector couldn't determine
+                                 # the number of matched tokens.
+-                                skip_request(request_queue)
++                                skip_request(request_queue, "kv_lookup_pending")
+                                 continue
+ 
+                             if self.prefix_replay_tokens:
+@@ -1189,7 +1194,7 @@
+ 
+                         # Skip request with pending mm encoding prefetches
+                         if self._ec_transfer_pending(request, num_computed_tokens):
+-                            skip_request(request_queue)
++                            skip_request(request_queue, "encoder_cache_transfer_pending")
+                             continue
+ 
+                         # Track first scheduled prefill, not post-preemption repeat prefills
+@@ -1212,7 +1217,7 @@
+                         num_computed_tokens = request.num_computed_tokens
+ 
+                         if self._ec_transfer_pending(request, num_computed_tokens):
+-                            skip_request(request_queue)
++                            skip_request(request_queue, "encoder_cache_transfer_pending")
+                             continue
+ 
+                     encoder_inputs_to_schedule = None
+@@ -1347,7 +1352,7 @@
+                             request, num_computed_tokens
+                         )
+                         if request_is_prefill != gate_prefill_step:
+-                            skip_request(request_queue)
++                            skip_request(request_queue, "admission_gate_phase")
+                             continue
+ 
+                     # During async KV load, no forward pass is run yet.
+@@ -1465,7 +1470,7 @@
+                                     num_computed_tokens,
+                                 )
+                             )
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "waiting_for_remote_kvs")
+                         if gate_prefill_step:
+                             gate_async_admission = True
+                             gate_prefill_done = True
+@@ -1473,6 +1478,8 @@
+                         continue
+ 
+                     request = request_queue.pop_request()
++                    if request in self.deferred_waiting:
++                        request._deferred_log_state = None
+                     self.deferred_waiting.discard(request)
+                     self.running.append(request)
+                     if num_external_computed_tokens > 0:
+@@ -2615,9 +2622,27 @@
+             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+         )
+ 
++    def _record_deferred_waiting(self, request: Request, reason: str) -> None:
++        self.deferred_waiting.add(request)
++        now = time.monotonic()
++        previous = getattr(request, "_deferred_log_state", None)
++        if previous is not None and now - previous < 30:
++            return
++        request._deferred_log_state = now
++        logger.info(
++            "Request deferred: request_id=%s reason=%s status=%s "
++            "prompt_tokens=%d computed_tokens=%d multimodal_inputs=%d",
++            request.request_id,
++            reason,
++            request.status.name,
++            request.num_prompt_tokens,
++            request.num_computed_tokens,
++            len(request.mm_features or ()),
++        )
++
+     def _enqueue_waiting_request(self, request: Request) -> None:
+         if self._is_blocked_waiting_status(request.status):
+-            self.deferred_waiting.add(request)
++            self._record_deferred_waiting(request, request.status.name.lower())
+         if self._holds_kv_blocks(request):
+             self.kv_holding_waiting.add_request(request)
+         else:

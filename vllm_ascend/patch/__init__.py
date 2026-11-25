@@ -1690,6 +1690,16 @@
 #   Future: contribute scheduler phase/dependency hooks upstream, then remove
 #           the downstream source patch and these dependency-light helpers.
 
+# ** File: platform/v41_deferred_reasons.patch **
+#   Target: pinned vLLM 0.31 Scheduler waiting and decode-first phase skips.
+#   Why: aggregate deferred counts cannot identify which scheduler condition
+#        delayed a request.
+#   How: log the reason and request counters at the existing deferral points,
+#        rate limited per request. Scheduling and queue order stay unchanged.
+#   Registration: tools/qc_dsv41/install.py applies this after the scheduler
+#                 source patches.
+#   Future: drop once upstream exposes request-level deferral reasons.
+#
 # ** File: platform/v41_staged_writes.patch **
 #   Target: vLLM 0.31 GPUModelRunner.add_requests and BlockTables.
 #   Why: UVA fallback otherwise submits unchanged sampler and block counts
