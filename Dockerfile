@@ -35,6 +35,7 @@ ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
 ARG VLLM_TAG=v0.34.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
+COPY tools/qc_dsv41/patches/ /tmp/qc-vllm-patches/
 RUN if [ -n "$VLLM_COMMIT" ]; then \
       git init /vllm-workspace/vllm && \
       git -C /vllm-workspace/vllm fetch --depth 1 $VLLM_REPO "$VLLM_COMMIT" && \
@@ -43,6 +44,7 @@ RUN if [ -n "$VLLM_COMMIT" ]; then \
       git clone --depth 1 -b $VLLM_TAG $VLLM_REPO /vllm-workspace/vllm; \
     fi && \
     test "$(git -C /vllm-workspace/vllm rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca && \
+    git -C /vllm-workspace/vllm apply /tmp/qc-vllm-patches/*.patch && \
     # Keep the release API version after applying the source patch.
     export VLLM_VERSION_OVERRIDE=0.34.0 VLLM_RS_BUILD_VERSION=0.34.0 && \
     VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] --extra-index-url ${PYTORCH_INDEX_URL} && \
