@@ -20,6 +20,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -50,12 +51,14 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -1040,6 +1043,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        self._uses_triton_slot_mapping = HAS_TRITON and get_current_hardware_profile().supports(
+            HardwareCapability.DSV41_TRITON_SLOT_MAPPING
+        )
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1101,6 +1107,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if name.endswith(".compressor.state_cache")
         )
         self._c2_full_source_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._metadata_scalar_cache: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._text_config_constants: dict[str, int] = {}
         self._device_metadata_enabled = False
         # Default to eager preparation. MRV2 temporarily sets this during
         # FULL warmup/capture so producers and consumer waits share one graph.
@@ -1308,6 +1316,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
+    def _metadata_scalar(self, value: int, reference: torch.Tensor) -> torch.Tensor:
+        key = (value, reference.dtype, reference.device)
+        scalar = self._metadata_scalar_cache.get(key)
+        if scalar is None:
+            scalar = torch.full((), value, dtype=reference.dtype, device=reference.device)
+            self._metadata_scalar_cache[key] = scalar
+        return scalar
+
+    def _cached_text_config_int(self, text_config, name: str) -> int:
+        value = self._text_config_constants.get(name)
+        if value is None:
+            value = int(get_config_value(text_config, name))
+            self._text_config_constants[name] = value
+        return value
+
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
@@ -1321,13 +1344,32 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # runner. Long KV and Indexer builders with the same physical
             # layout then share one persistent [T, 2] mapping, while every SWA
             # group owns a distinct mapping buffer.
-            slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}"
-            flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
+            skip_ring = bool(kwargs.get("skip_ring_state_update", False))
+            slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}:s{skip_ring}"
+            flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}:s{skip_ring}"
             prepared_slots = self.common_v41_metadata.get(slot_key)
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
             if prepared_slots is None or prepared_flat_slots is None:
                 active_slots = common.slot_mapping[: req.num_input_tokens]
-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
+                if (
+                    active_slots.device.type == "npu"
+                    and self._uses_triton_slot_mapping
+                    and (req.positions is not None or req.compress_ratio != 2 or not compressed)
+                ):
+                    prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
+                        active_slots,
+                        req.positions if req.positions is not None else active_slots,
+                        common.query_start_loc,
+                        req.num_input_tokens,
+                        req.num_actual_reqs,
+                        req.num_actual_tokens,
+                        req.storage_block_size,
+                        req.compress_ratio if compressed else 1,
+                        skip_update=skip_ring,
+                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
+                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                    )
+                elif self._uses_a5_packed_cache and active_slots.device.type == "npu":
                     assert self._device_backend is not None
                     prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
                     prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
@@ -1346,7 +1388,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
                         from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
                             PackedCacheSlotMapping,
-                            build_packed_cache_slot_mapping,
                         )
 
                         if launch is build_packed_cache_slot_mapping:
@@ -1612,12 +1653,15 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 first_blocks = common.block_table_tensor[: req.num_reqs, 0]
                 live = (torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs) & (first_blocks > 0)
                 used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
-                used = torch.where(live, used, 0)
+                used = torch.where(live, used, self._metadata_scalar(0, used))
                 ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
                 ring_meta[1].copy_(used)
                 ring_meta[2].copy_(starts)
                 ring_meta[3].copy_(starts)
-                ring_meta[4].copy_(torch.where(used > 0, first_blocks, 0))
+                if first_blocks.dtype == ring_meta.dtype:
+                    torch.where(used > 0, first_blocks, self._metadata_scalar(0, first_blocks), out=ring_meta[4])
+                else:
+                    ring_meta[4].copy_(torch.where(used > 0, first_blocks, self._metadata_scalar(0, first_blocks)))
                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
                 token_indices = torch.arange(req.num_input_tokens, device=input_positions.device)
                 valid = token_indices < valid_end
@@ -1630,12 +1674,10 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                     token_has_ring[: req.num_actual_tokens] = first_blocks[token_req_ids] > 0
                 complete = (input_positions.remainder(2) == 1) & valid & token_has_ring
                 self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
-                self._c2_source_positions[: req.num_input_tokens].copy_(
-                    torch.where(
-                        complete,
-                        input_positions - 1,
-                        torch.zeros_like(input_positions),
-                    )
+                source_positions = self._c2_source_positions[: req.num_input_tokens]
+                previous_positions = (input_positions - 1).to(source_positions.dtype)
+                torch.where(
+                    complete, previous_positions, self._metadata_scalar(0, source_positions), out=source_positions
                 )
                 if full_source_cos is not None and full_source_sin is not None:
                     gather_idx = (
@@ -1713,12 +1755,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         n_local_heads = int(
             kwargs.get(
                 "num_query_heads",
-                int(get_config_value(text_config, "num_attention_heads"))
+                self._cached_text_config_int(text_config, "num_attention_heads")
                 // self.vllm_config.parallel_config.tensor_parallel_size,
             )
         )
-        head_dim = int(get_config_value(text_config, "head_dim"))
-        index_topk = int(get_config_value(text_config, "index_topk"))
+        head_dim = self._cached_text_config_int(text_config, "head_dim")
+        index_topk = self._cached_text_config_int(text_config, "index_topk")
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
@@ -1957,7 +1999,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
-        index_topk = int(get_config_value(text_config, "index_topk"))
+        index_topk = self._cached_text_config_int(text_config, "index_topk")
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
@@ -1990,9 +2032,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         batch_size=req.num_reqs,
                         max_seqlen_q=-1,
                         max_seqlen_k=-1,
-                        num_heads_q=int(get_config_value(text_config, "index_n_heads")),
+                        num_heads_q=self._cached_text_config_int(text_config, "index_n_heads"),
                         num_heads_k=1,
-                        head_dim=int(get_config_value(text_config, "index_head_dim")),
+                        head_dim=self._cached_text_config_int(text_config, "index_head_dim"),
                         topk=index_topk,
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
@@ -2006,9 +2048,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
                 def build_qli_metadata() -> None:
                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-                        int(get_config_value(text_config, "index_n_heads")),
+                        self._cached_text_config_int(text_config, "index_n_heads"),
                         1,
-                        int(get_config_value(text_config, "index_head_dim")),
+                        self._cached_text_config_int(text_config, "index_head_dim"),
                         index_topk,
                         2,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
