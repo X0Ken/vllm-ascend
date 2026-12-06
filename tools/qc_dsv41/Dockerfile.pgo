@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+ARG BASE_IMAGE=vllm-ascend-qc-dsv41:p16
+FROM ${BASE_IMAGE}
+
+RUN python3 -c 'import sys; assert sys.version_info[:3] == (3, 12, 13); assert sys.base_prefix == "/usr/local/python3.12.13"'
+COPY libpython3.12.so.1.0 /usr/local/python3.12.13/lib/libpython3.12.so.1.0
+RUN python3 -c 'import ctypes, multiprocessing, ssl, sys; assert sys.version_info[:3] == (3, 12, 13)'
