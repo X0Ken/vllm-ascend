@@ -142,6 +142,7 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     builder._device_metadata_tasks = ()
     builder._supports_device_ops = True
     builder._uses_a5_packed_cache = True
+    builder._text_config_constants = {}
     builder.common_v41_batch_metadata = {}
     buffer = torch.full((8,), -1, dtype=torch.int32)
     builder._qli_metadata = buffer
