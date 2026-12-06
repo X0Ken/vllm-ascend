@@ -120,6 +120,7 @@ def build_fused_experts_input(
     w1: torch.Tensor | list[torch.Tensor] | None = None,
     w2: torch.Tensor | list[torch.Tensor] | None = None,
     expert_map: torch.Tensor | None = None,
+    use_expert_range_mask: bool = False,
     global_redundant_expert_num: int = 0,
     mc2_mask: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
@@ -162,6 +163,7 @@ def build_fused_experts_input(
         ),
         routing=MoeRouterInput(
             expert_map=expert_map,
+            use_expert_range_mask=use_expert_range_mask,
             global_redundant_expert_num=global_redundant_expert_num,
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
