@@ -24,6 +24,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -139,6 +140,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        ascend_config = get_ascend_config()
+        self.enable_moe_range_mask = ascend_config.enable_moe_range_mask and not ascend_config.enable_force_eplb
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
 
@@ -226,6 +229,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 layer=layer,
                 quant_type=self.quant_type,
                 expert_map=layer.ascend_expert_map,
+                use_expert_range_mask=(
+                    self.enable_moe_range_mask
+                    and layer.expert_placement_strategy == "linear"
+                    and not layer.moe_config.moe_parallel_config.enable_eplb
+                    and not layer.expert_map_manager.num_fused_shared_experts
+                ),
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,

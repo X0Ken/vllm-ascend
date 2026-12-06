@@ -22,8 +22,12 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group")
+    @patch(
+        "vllm_ascend.quantization.methods.w4a8.w4a8.get_ascend_config",
+        return_value=SimpleNamespace(enable_moe_range_mask=False, enable_force_eplb=False),
+    )
     @patch("torch.distributed.get_rank", return_value=0)
-    def setUp(self, mock_get_rank, mock_get_mc2_group, get_current_vllm_config):
+    def setUp(self, mock_get_rank, mock_get_ascend_config, mock_get_mc2_group, get_current_vllm_config):
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
@@ -36,7 +40,11 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
-    def test_init_raise_error(self, get_current_vllm_config, mock_tp_size):
+    @patch(
+        "vllm_ascend.quantization.methods.w4a8.w4a8.get_ascend_config",
+        return_value=SimpleNamespace(enable_moe_range_mask=False, enable_force_eplb=False),
+    )
+    def test_init_raise_error(self, mock_get_ascend_config, get_current_vllm_config, mock_tp_size):
         # test init rejects per-group quantization
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 256})

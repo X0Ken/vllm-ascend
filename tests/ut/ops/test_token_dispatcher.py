@@ -52,6 +52,7 @@ def build_token_dispatch_input_fixture(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None = None,
+    use_expert_range_mask: bool = False,
     global_redundant_expert_num: int = 0,
     apply_router_weight_on_input: bool = False,
     pertoken_scale: torch.Tensor | None = None,
@@ -70,6 +71,7 @@ def build_token_dispatch_input_fixture(
         topk_ids=topk_ids,
         routing=MoeRouterInput(
             expert_map=expert_map,
+            use_expert_range_mask=use_expert_range_mask,
             global_redundant_expert_num=global_redundant_expert_num,
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -618,6 +620,50 @@ class TestTokenDispatcherWithMC2(TestBase):
                 kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, metadata)
                 self.assertEqual(kwargs["comm_quant_mode"], expected)
                 self.assertIs(kwargs["expand_x"], hidden_states)
+
+
+@pytest.mark.parametrize(
+    ("expert_map", "expert_ids_dtype", "enable_range_mask", "redundant_experts", "expect_range_mask"),
+    [
+        ([-1, -1, 0, 1], torch.int32, True, 0, True),
+        ([-1, 0, -1, 1], torch.int32, False, 0, False),
+        ([-1, 0, 1], torch.int32, True, 0, False),
+        ([-1, -1, 0, 1], torch.int32, True, 1, False),
+        ([-1, -1, 0, 1], torch.int64, True, 0, False),
+    ],
+)
+def test_allgather_expert_range_mask(
+    expert_map, expert_ids_dtype, enable_range_mask, redundant_experts, expect_range_mask
+):
+    expert_map = torch.tensor(expert_map, dtype=torch.int32)
+    dispatcher = TokenDispatcherWithAllGather(top_k=expert_map.numel(), num_local_experts=2)
+    topk_ids = torch.arange(expert_map.numel(), dtype=expert_ids_dtype).unsqueeze(0)
+    topk_weights = torch.tensor([[-1.0, -0.0, 0.5, 0.25]])[:, : expert_map.numel()]
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=torch.ones(1, 8),
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        expert_map=expert_map,
+        use_expert_range_mask=enable_range_mask,
+        global_redundant_expert_num=redundant_experts,
+    )
+    with (
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=1, world_size=2),
+        ),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=(torch.ones(2, 8), torch.arange(2), torch.ones(2), None),
+        ) as route,
+        patch.object(dispatcher, "_expert_range_mask", wraps=dispatcher._expert_range_mask) as range_mask,
+    ):
+        output = dispatcher.token_dispatch(token_input)
+    actual_weights = output.combine_metadata.topk_weights
+    expected_weights = topk_weights * (expert_map[topk_ids] != -1)
+    assert torch.equal(actual_weights.view(torch.int32), expected_weights.view(torch.int32))
+    assert range_mask.call_count == int(expect_range_mask)
+    assert route.call_args.kwargs["active_expert_range"] == [2, 4]
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
