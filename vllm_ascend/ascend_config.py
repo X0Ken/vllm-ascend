@@ -659,6 +659,8 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     enable_moe_range_mask: bool = False
+    # Single-group BF16 output projection on supported DeepSeek V4.1 devices.
+    enable_dsv41_o_proj_2d: bool = True
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)

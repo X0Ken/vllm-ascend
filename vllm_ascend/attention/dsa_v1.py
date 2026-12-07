@@ -66,6 +66,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
     get_potential_max_tokens,
+    is_deepseek_v41,
     npu_stream_switch,
     oproj_tp_enable,
 )
@@ -2155,7 +2156,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             TurboQuantLatent(legacy_hadamard=True) if is_turboquant(self.vllm_config) and compress_ratio == 4 else None
         )
         self.softmax_scale = self.head_dim**-0.5
-        self.support_fp8_attention = get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        hardware = get_current_hardware_profile()
+        self.support_fp8_attention = hardware.supports(HardwareCapability.FP8_ATTENTION)
 
         # MLA Args
         self.wq_a = kwargs["wq_a"]
@@ -2183,6 +2185,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.attn_sink = kwargs["attn_sink"]
 
         ascend_config = get_ascend_config()
+        self.use_o_proj_2d = (
+            hardware.supports(HardwareCapability.DSV41_SINGLE_GROUP_O_PROJ_GEMM)
+            and n_local_groups == 1
+            and ascend_config.enable_dsv41_o_proj_2d
+            and ascend_config.weight_nz_mode != 2
+            and is_deepseek_v41(self.vllm_config.model_config.hf_config)
+        )
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
@@ -2378,7 +2387,19 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             dist.reduce_scatter_tensor(self._oproj_rs_out_buf, o_proj_output, group=oproj_group.device_group)
             output[...] = self._oproj_rs_out_buf[:num_tokens]
         else:
-            o_proj_input = self._wo_a_bmm(o_proj_input)
+            weight = self.wo_a.weight
+            if (
+                self.use_o_proj_2d
+                and o_proj_input.dtype == torch.bfloat16
+                and weight.dtype == torch.bfloat16
+                and weight.ndim == 3
+                and weight.shape[0] == 1
+            ):
+                # TP assigns a complete output group to this rank. Removing
+                # the singleton group dimension preserves the projection.
+                o_proj_input = torch.matmul(o_proj_input.squeeze(1), weight.squeeze(0))
+            else:
+                o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
             output[...] = self.wo_b(o_proj_input)
         return output
