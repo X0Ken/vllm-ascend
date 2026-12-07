@@ -2108,6 +2108,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     """
 
     enable_pcp_o_proj_weight_sharding = False
+    use_o_proj_2d = False
 
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
@@ -2185,12 +2186,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.attn_sink = kwargs["attn_sink"]
 
         ascend_config = get_ascend_config()
+        model_config = getattr(self.vllm_config, "model_config", None)
         self.use_o_proj_2d = (
             hardware.supports(HardwareCapability.DSV41_SINGLE_GROUP_O_PROJ_GEMM)
             and n_local_groups == 1
+            and is_deepseek_v41(getattr(model_config, "hf_config", None))
             and ascend_config.enable_dsv41_o_proj_2d
             and ascend_config.weight_nz_mode != 2
-            and is_deepseek_v41(self.vllm_config.model_config.hf_config)
         )
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
 
@@ -2387,11 +2389,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             dist.reduce_scatter_tensor(self._oproj_rs_out_buf, o_proj_output, group=oproj_group.device_group)
             output[...] = self._oproj_rs_out_buf[:num_tokens]
         else:
-            weight = self.wo_a.weight
             if (
                 self.use_o_proj_2d
                 and o_proj_input.dtype == torch.bfloat16
-                and weight.dtype == torch.bfloat16
+                and (weight := self.wo_a.weight).dtype == torch.bfloat16
                 and weight.ndim == 3
                 and weight.shape[0] == 1
             ):
