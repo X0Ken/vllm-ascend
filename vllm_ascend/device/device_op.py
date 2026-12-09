@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
 ACL_HOST_REG_MAPPED = 0x2
-ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
@@ -200,11 +199,10 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # PINNED prevents paging while MAPPED exposes the host allocation to
-        # NPU kernels. Both flags are required by the standard runtime path.
-        # TODO: unify flags when supported CANN runtimes accept the same ABI.
-        return ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED
+        """Return the ACL flags for mapping host UVA memory."""
+        # aclrtMallocHost already locks the pages. Newer HDKs can reject the
+        # redundant PINNED flag when registering those allocations.
+        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):

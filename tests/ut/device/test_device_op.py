@@ -59,8 +59,8 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
-def test_host_registration_flags_follow_runtime_abi():
-    assert BaseDeviceAdaptor.host_register_flags() == 0x10000002
+def test_host_registration_uses_mapped_only():
+    assert BaseDeviceAdaptor.host_register_flags() == 0x2
     assert A5DeviceAdaptor.host_register_flags() == 0x2
 
 
