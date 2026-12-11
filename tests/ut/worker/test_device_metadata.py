@@ -37,6 +37,9 @@ class _FakeStream:
     def wait_event(self, event: "_FakeEvent") -> None:
         self.calls.append((self.name, "wait", event.name))
 
+    def wait_stream(self, stream: "_FakeStream") -> None:
+        self.calls.append((self.name, "wait_stream", stream.name))
+
 
 class _FakeEvent:
     def __init__(self, name: str, calls: list[tuple]) -> None:
@@ -82,6 +85,7 @@ def executor_env(monkeypatch):
     monkeypatch.setattr(torch.npu, "Event", make_event)
     monkeypatch.setattr(torch.npu, "ExternalEvent", make_external_event, raising=False)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: model_stream)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.npu, "stream", lambda stream: nullcontext())
 
     return DeviceMetadataExecutor(), calls, allocations
@@ -453,6 +457,43 @@ def test_graph_producers_only_run_inside_forward_not_runtime_prepare(state):
         prepare(state, Builder(), full=True)
         state.finish_replay()  # all device work comes from captured nodes
     assert state.executor.calls == ["submit", "wait", "release"]
+
+
+def test_external_capture_replay_and_failed_replay_reset_events(executor_env):
+    executor, calls, allocations = executor_env
+    owner = device_metadata.TargetDeviceMetadata.__new__(device_metadata.TargetDeviceMetadata)
+    owner.executor = executor
+    owner.capture_producers = False
+    owner._failed = False
+
+    builder = Builder()
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    task = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1)
+    for_capture = {"for_capture": True, "batch_descriptor": 6}
+    owner._tasks = ()
+    with owner.build(groups, True, **for_capture):
+        assert not builder.in_graph
+        builder.tasks = (task,)
+    assert executor.submission_in_flight
+    owner.finish()
+    owner.reset_after_capture()
+    assert allocations.count("external-0") == 1
+    assert ("model", "wait_stream", "metadata") in calls
+
+    calls.clear()
+    with owner.build(groups, True):
+        builder.tasks = (task,)
+    assert not calls
+    owner.submit_for_replay(6)
+    owner.finish_replay(failed=True)
+    assert not executor.submission_in_flight
+    assert allocations.count("external-0") == 1
+    assert ("metadata", "wait", "reusable") in calls
+    assert calls[-3:] == [
+        ("model", "wait_stream", "metadata"),
+        ("model", "reset", "external-0"),
+        ("model", "record", "reusable"),
+    ]
 
 
 def test_build_failure_clears_provider(state):

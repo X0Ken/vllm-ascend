@@ -62,6 +62,7 @@ def _make_runner():
     runner.ascend_config = SimpleNamespace(
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
+        enable_dsv41_graph_external_metadata=False,
     )
     runner.vllm_config = SimpleNamespace(
         speculative_config=None,
