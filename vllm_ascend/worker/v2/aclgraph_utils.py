@@ -130,7 +130,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        replay_finished = False
         try:
+            if metadata is not None:
+                metadata.submit_for_replay(desc.num_tokens)
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
             if prepare_engram is not None and has_pending_engram:
@@ -155,10 +158,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
+            replay_finished = True
             return result
         finally:
             if metadata is not None:
-                metadata.finish_replay()
+                metadata.finish_replay(failed=not replay_finished)
 
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
@@ -210,6 +214,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+                metadata.reset_after_capture()
 
 
 class ModelWithContext(nn.Module):

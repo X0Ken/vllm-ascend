@@ -3415,6 +3415,32 @@ vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
 Install the Ascend builds of TileLang and TileKernels on each C1 worker.
 
+### 9.4 A2 Single-Node Performance Options
+
+For an A2 DeepSeek V4.1 deployment with Model Runner V2, DP1 and no context
+parallelism, `enable_dsv41_graph_external_metadata` runs the target metadata
+producers on a separate NPU stream. The captured decode graph uses external
+events for each padded batch size to wait for those producers.
+
+With tensor parallelism and replicated input rows,
+`enable_dsv41_engram_wkv_tp` shards the Engram WKV projection along its output
+dimension and gathers the result before the gate. Sequence parallelism, TP1 and
+output dimensions that do not divide evenly by TP use the replicated projection.
+Both options are off by default. Merge the following keys into the existing
+`--additional-config` JSON to enable them:
+
+```json
+{
+    "enable_dsv41_graph_external_metadata": true,
+    "enable_dsv41_engram_wkv_tp": true
+}
+```
+
+To test less restrictive HCCL reduction ordering, start the isolated service
+with `HCCL_OP_EXPANSION_MODE=AIV` and `HCCL_DETERMINISTIC=false`. Engram WKV
+sharding and the HCCL setting can change floating-point results and generated
+tokens. Keep `HCCL_DETERMINISTIC=strict` when ordered reduction is required.
+
 ## 10 FAQ
 
 ### 10.1 How do I enable tool calling and reasoning parsing?

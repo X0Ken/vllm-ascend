@@ -834,6 +834,10 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     enable_moe_range_mask: bool = False
+    # Run V4.1 target metadata producers outside MRV2's decode graph on A2.
+    enable_dsv41_graph_external_metadata: bool = False
+    # Shard the Engram projection output across TP ranks for replicated input rows.
+    enable_dsv41_engram_wkv_tp: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
