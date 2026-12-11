@@ -64,6 +64,8 @@ class HardwareCapability(Enum):
     DSV41_TRITON_SLOT_MAPPING = auto()
     # Use an ordinary GEMM for a single BF16 V4.1 output group.
     DSV41_SINGLE_GROUP_O_PROJ_GEMM = auto()
+    # Graph-external metadata for the V4.1 MRV2 target on the packaged A2 stack.
+    DSV41_GRAPH_EXTERNAL_METADATA = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
     SCATTER_ND_CACHE_STORE = auto()
     # Extend SK cache writes to non-overlapping row-strided destinations.
@@ -443,6 +445,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
                 HardwareCapability.DSV41_SINGLE_GROUP_O_PROJ_GEMM,
+                HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is

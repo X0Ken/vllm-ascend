@@ -77,6 +77,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -583,6 +584,20 @@ class NPUModelRunner(GPUModelRunner):
             )
             else None
         )
+        if (
+            self.model_state.device_metadata is None
+            and self.model_config.architecture == "DeepseekV41ForCausalLM"
+            and self.ascend_config.enable_dsv41_graph_external_metadata
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA)
+        ):
+            parallel = self.vllm_config.parallel_config
+            if (
+                parallel.data_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+            ):
+                raise ValueError("DeepSeek V4.1 graph-external metadata requires DP1 without context parallelism")
+            self.model_state.device_metadata = TargetDeviceMetadata(capture_producers=False)
 
         # Register the exact bound state-copy layouts; kernel_warmup owns
         # compilation before model dummy runs and graph capture.

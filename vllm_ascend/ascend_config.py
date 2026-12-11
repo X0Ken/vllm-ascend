@@ -661,6 +661,10 @@ class AscendConfig:
     enable_moe_range_mask: bool = False
     # Single-group BF16 output projection on supported DeepSeek V4.1 devices.
     enable_dsv41_o_proj_2d: bool = True
+    # Run V4.1 target metadata producers outside MRV2's decode graph on A2.
+    enable_dsv41_graph_external_metadata: bool = False
+    # Shard the Engram projection output across TP ranks for replicated input rows.
+    enable_dsv41_engram_wkv_tp: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)

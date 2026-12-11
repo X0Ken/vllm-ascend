@@ -1053,7 +1053,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
-            self.engram = AscendEngram(config, quant_config, f"{prefix}.engram")
+            self.engram = AscendEngram(
+                config,
+                quant_config,
+                f"{prefix}.engram",
+                use_wkv_tp=get_ascend_config().enable_dsv41_engram_wkv_tp and not self.use_sequence_parallel,
+            )
         else:
             self.engram = None
 

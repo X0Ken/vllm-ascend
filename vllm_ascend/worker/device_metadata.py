@@ -70,13 +70,15 @@ class DeviceMetadataExecutor:
         self.stream = torch.npu.Stream()
         self._inputs_ready = torch.npu.Event()
         self._stage_ready: dict[tuple[DeviceMetadataStage, int], torch.npu.Event] = {}
-        self._external_stage_ready: dict[tuple[BatchDescriptor, DeviceMetadataStage, int], torch.npu.ExternalEvent] = {}
-        self._external_frontiers: dict[BatchDescriptor, set[tuple[DeviceMetadataStage, int]]] = {}
+        self._external_stage_ready: dict[
+            tuple[BatchDescriptor | int, DeviceMetadataStage, int], torch.npu.ExternalEvent
+        ] = {}
+        self._external_frontiers: dict[BatchDescriptor | int, set[tuple[DeviceMetadataStage, int]]] = {}
         self._buffer_reusable = torch.npu.Event()
         self._has_reuse_fence = False
         self._submission_in_flight = False
         self._waited_stages: set[tuple[DeviceMetadataStage, int]] = set()
-        self._batch_descriptor: BatchDescriptor | None = None
+        self._batch_descriptor: BatchDescriptor | int | None = None
         # Reuse each SAS group's first-consumption order across batch shapes.
         self._attention_order: dict[int, int] = {}
 
@@ -91,7 +93,7 @@ class DeviceMetadataExecutor:
     def submit(
         self,
         tasks: Iterable[DeviceMetadataTask],
-        batch_descriptor: BatchDescriptor | None = None,
+        batch_descriptor: BatchDescriptor | int | None = None,
     ) -> None:
         if self.capture_producers and batch_descriptor is not None:
             raise ValueError("Graph-side producers must not use graph-external events")
@@ -163,13 +165,19 @@ class DeviceMetadataExecutor:
     def release(self) -> None:
         if not self._submission_in_flight:
             raise RuntimeError("No device metadata submission is in flight")
-        if not self.capture_producers:
+        if not self.capture_producers and not torch.npu.is_current_stream_capturing():
             self._buffer_reusable.record(torch.npu.current_stream())
             self._has_reuse_fence = True
         # Captured producers are joined before release. The next input-ready
         # event follows all consumers on the main stream and fences reuse.
         self._submission_in_flight = False
         self._batch_descriptor = None
+
+    def reset_external_events(self) -> None:
+        main = torch.npu.current_stream()
+        main.wait_stream(self.stream)
+        for event in self._external_stage_ready.values():
+            event.reset(main)
 
 
 def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
@@ -197,21 +205,29 @@ class TargetDeviceMetadata:
     Every producer is joined before the next async step may reuse its inputs.
     """
 
-    def __init__(self):
-        self.executor = DeviceMetadataExecutor(capture_producers=True)
+    def __init__(self, *, capture_producers: bool = True):
+        self.capture_producers = capture_producers
+        self.executor = DeviceMetadataExecutor(capture_producers=capture_producers)
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
         self._failed = False
 
     def run_build(self, build_fn, **kwargs):
-        full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
-        with self.build(kwargs["attn_groups"], full_graph):
+        for_capture = bool(kwargs.get("for_cudagraph_capture", False))
+        full_graph = bool(kwargs.get("full_graph_mode", False) or for_capture)
+        batch_descriptor = kwargs.get("num_tokens") if (for_capture and not self.capture_producers) else None
+        with self.build(
+            kwargs["attn_groups"],
+            full_graph,
+            for_capture=for_capture,
+            batch_descriptor=batch_descriptor,
+        ):
             metadata = build_fn(**kwargs)
             for resource in metadata.values():
                 resource.device_metadata_executor = self.executor
             return metadata
 
     @contextmanager
-    def build(self, attn_groups, full_graph: bool):
+    def build(self, attn_groups, full_graph: bool, *, for_capture: bool = False, batch_descriptor: int | None = None):
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
@@ -225,7 +241,7 @@ class TargetDeviceMetadata:
         }
         with ExitStack() as stack:
             for provider in providers.values():
-                stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))
+                stack.enter_context(provider.defer_device_metadata(in_graph=(full_graph and self.capture_producers)))
             try:
                 yield
             except BaseException:
@@ -235,15 +251,36 @@ class TargetDeviceMetadata:
             self._tasks = tuple(
                 task for provider in providers.values() for task in provider.take_device_metadata_tasks()
             )
-        if not full_graph:
+        if not self.capture_producers:
+            # Graph-external producer stream:
+            # - for_capture: submit outside capture with desc.num_tokens ExternalEvents.
+            # - eager (!full_graph): submit now with plain Events.
+            # - runtime FULL replay: defer to submit_for_replay(desc.num_tokens) in run_fullgraph
+            #   so the ExternalEvent bucket key matches the padded graph descriptor.
+            if for_capture:
+                self.begin_forward(batch_descriptor=batch_descriptor)
+            elif not full_graph:
+                self.begin_forward(batch_descriptor=None)
+        elif not full_graph:
             self.begin_forward()
 
-    def begin_forward(self):
+    def submit_for_replay(self, batch_descriptor: int) -> None:
+        if not self.capture_producers and self._tasks and not self.executor.submission_in_flight:
+            self.begin_forward(batch_descriptor=batch_descriptor)
+
+    def reset_after_capture(self) -> None:
+        if not self.capture_producers:
+            self.executor.reset_external_events()
+
+    def begin_forward(self, batch_descriptor: int | None = None):
         """Called inside target graph warmup/capture, or after eager prepare."""
         if not self._tasks or self.executor.submission_in_flight:
             return
         try:
-            self.executor.submit(self._tasks)
+            if batch_descriptor is None:
+                self.executor.submit(self._tasks)
+            else:
+                self.executor.submit(self._tasks, batch_descriptor=batch_descriptor)
         except BaseException:
             self._failed = True
             if self.executor.submission_in_flight:
@@ -261,9 +298,16 @@ class TargetDeviceMetadata:
             self.executor.release()
         self._tasks = ()
 
-    def finish_replay(self):
-        # Producers, waits and joins are all graph nodes. Runtime preparation
-        # only refreshed their persistent inputs; do not re-submit on the host.
-        if self.executor.submission_in_flight:
-            raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
+    def finish_replay(self, *, failed: bool = False):
+        # Captured producers: waits and joins are all graph nodes.
+        # Graph-external producers: release the in-flight submission and
+        # record the reuse fence after the FULL graph replay has been enqueued.
+        if self.capture_producers:
+            if self.executor.submission_in_flight:
+                raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
+        elif self.executor.submission_in_flight:
+            if failed:
+                # The graph may not have consumed and reset its external events.
+                self.executor.reset_external_events()
+            self.executor.release()
         self._tasks = ()
