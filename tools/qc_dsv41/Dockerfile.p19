@@ -1,0 +1,21 @@
+FROM sha256:2891eb70ef7d6f56dfeea76fa451bc2f0ef69a05423bb36aad07753f39b7af83
+ARG REVISION
+LABEL org.opencontainers.image.title="vLLM Ascend QC DeepSeek V4.1 Flash P19" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.base.digest="sha256:2891eb70ef7d6f56dfeea76fa451bc2f0ef69a05423bb36aad07753f39b7af83"
+COPY source.bundle /tmp/p19-source.bundle
+RUN set -eu; \
+    plugin=/vllm-workspace/vllm-ascend; \
+    cd /vllm-workspace/vllm; \
+    test "$(git rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca; \
+    printf '%s\n' \
+        'f2dc81e0b8487972917f30a4a6b6550703bcb6b09500cd8fff7181348b547b76  vllm/tokenizers/deepseek_v41.py' \
+        'b03b1efc604b8263eff2624a94820fc00a235b9aad4a8bc7118f8ae4979f6f81  vllm/tokenizers/deepseek_v41_encoding.py' | sha256sum -c -; \
+    git -C "$plugin" bundle verify /tmp/p19-source.bundle; \
+    git -C "$plugin" fetch /tmp/p19-source.bundle HEAD; \
+    test "$(git -C "$plugin" rev-parse FETCH_HEAD)" = "$REVISION"; \
+    git -C "$plugin" diff --exit-code HEAD FETCH_HEAD -- . ':!tools/qc_dsv41'; \
+    git -C "$plugin" checkout --detach "$REVISION"; \
+    git apply "$plugin/tools/qc_dsv41/patches/03-control-spans.patch"; \
+    python3 -m compileall -q -f vllm/tokenizers/deepseek_v41*.py; \
+    rm /tmp/p19-source.bundle

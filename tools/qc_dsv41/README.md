@@ -20,3 +20,25 @@ docker build --build-arg BASE_IMAGE=vllm-ascend-qc-dsv41:p16 \
 
 Select the PGO image for the PGO-only run. The MoE range mask has its own
 `--additional-config '{"enable_moe_range_mask":true}'` switch.
+
+## P19 offline build and 1214 prompt checks
+
+P19 applies a vLLM core patch to the local AArch64 P18 image. It keeps
+the V4.1 chat template controls separate from literal message text through
+tokenization, including multimodal tool results. Use tokenizer mode
+`deepseek_v41`. Do not flatten the prompt and encode it again. Raw completion
+strings, custom templates and tool namespaces are outside the patch scope.
+The span logic follows the [1214 reference encoder](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214/file/view/master/encoding/encoding.py).
+
+Run from the repository root at the P19 commit. The offline bundle must only
+change files under tools/qc_dsv41 relative to P18. Use a trusted local copy
+of the 1214 release with its encoding directory for the comparison.
+
+```bash
+ctx=$(mktemp -d)
+git bundle create "$ctx/source.bundle" HEAD ^2574cf320b13c4467084dc14d8e2f60ea8e0ac64
+docker build --network none --pull=false --build-arg REVISION="$(git rev-parse HEAD)" \
+    -f tools/qc_dsv41/Dockerfile.p19 -t vllm-ascend-qc-dsv41:p19 "$ctx"
+# Inside the P19 runtime with the model mounted read-only at /model
+python3 /vllm-workspace/vllm-ascend/tools/qc_dsv41/check_control_spans.py /model
+```
