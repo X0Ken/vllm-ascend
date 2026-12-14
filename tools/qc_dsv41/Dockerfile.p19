@@ -10,6 +10,7 @@ RUN set -eu; \
     test "$(git rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca; \
     printf '%s\n' \
         'f2dc81e0b8487972917f30a4a6b6550703bcb6b09500cd8fff7181348b547b76  vllm/tokenizers/deepseek_v41.py' \
+        '69d318f888a9305633def8736fd8ee9d3809f21a99296b853021760fdde27345  vllm/renderers/deepseek_v4.py' \
         'b03b1efc604b8263eff2624a94820fc00a235b9aad4a8bc7118f8ae4979f6f81  vllm/tokenizers/deepseek_v41_encoding.py' | sha256sum -c -; \
     git -C "$plugin" bundle verify /tmp/p19-source.bundle; \
     git -C "$plugin" fetch /tmp/p19-source.bundle HEAD; \
@@ -17,5 +18,5 @@ RUN set -eu; \
     git -C "$plugin" diff --exit-code HEAD FETCH_HEAD -- . ':!tools/qc_dsv41'; \
     git -C "$plugin" checkout --detach "$REVISION"; \
     git apply "$plugin/tools/qc_dsv41/patches/03-control-spans.patch"; \
-    python3 -m compileall -q -f vllm/tokenizers/deepseek_v41*.py; \
+    python3 -m compileall -q -f vllm/renderers/deepseek_v4.py vllm/tokenizers/deepseek_v41*.py; \
     rm /tmp/p19-source.bundle
