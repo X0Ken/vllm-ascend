@@ -454,3 +454,15 @@
 
 -    return prompt
 +    return _join_prompts(parts)
+--- a/vllm/renderers/deepseek_v4.py
++++ b/vllm/renderers/deepseek_v4.py
+@@ -116,5 +116,9 @@
+     def _apply_chat_template(self, *args, **kwargs):
+         image_order: list[int] = []
+         kwargs["image_order"] = image_order
++        # The online and offline renderers default to text for non-Mistral
++        # models. Re-encoding text loses the distinction between V4.1
++        # template controls and literal content, including tool results.
++        kwargs["tokenize"] = True
+         prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
+         return prompt_raw, image_order

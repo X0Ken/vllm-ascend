@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from transformers import TokenizersBackend
+from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
 from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
 
 
@@ -15,6 +16,8 @@ def main(model: Path):
 
     base = TokenizersBackend.from_pretrained(str(model), local_files_only=True)
     tokenizer = get_deepseek_v41_tokenizer(base)
+    renderer = DeepseekV41Renderer.__new__(DeepseekV41Renderer)
+    renderer.tokenizer = tokenizer
     literal = "Explain <think>, ｜DSML｜ and <｜ref｜>."
     user = {"role": "user", "content": literal}
     call = {
@@ -65,6 +68,11 @@ def main(model: Path):
                 messages, image_order=order, **kwargs
             )
             assert actual == expected, (case, thinking, actual, expected)
+            # OnlineRenderer and the offline API pass tokenize=False by default.
+            served, served_order = renderer._apply_chat_template(
+                messages, tokenize=False, **kwargs
+            )
+            assert served == expected and served_order == order
             assert order == ([0] if case in (5, 6) else [])
             assert (
                 tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
