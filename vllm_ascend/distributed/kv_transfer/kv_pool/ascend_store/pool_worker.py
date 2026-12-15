@@ -115,10 +115,53 @@ def _get_hdk_version() -> Version | None:
     return None
 
 
+class _MooncakeLookupCircuit:
+    """Suppress only new prefix lookups, never transfers for an accepted hit."""
+
+    _FAILURES = 3
+    _COOLDOWN_S = 10.0
+    _RPC_ERRORS = (-900, -901)  # Mooncake RPC_FAIL and RPC_TIMEOUT
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._retry_at = 0.0
+
+    def lookup(self, exists, keys):
+        with self._lock:
+            probe = self._retry_at != 0
+            if probe:
+                if time.monotonic() < self._retry_at:
+                    return [0] * len(keys)
+                self._retry_at = math.inf  # A single caller probes after cooldown.
+        failed = True
+        try:
+            result = exists(keys)
+            failed = bool(result) and all(code in self._RPC_ERRORS for code in result)
+            return [0] * len(keys) if failed else result
+        except (ConnectionError, TimeoutError):
+            raise
+        except Exception:
+            failed = False
+            raise
+        finally:
+            with self._lock:
+                # Ignore responses from calls already in flight when the circuit opened.
+                if probe or not self._retry_at:
+                    self._failures = self._failures + 1 if failed else 0
+                    if self._failures >= self._FAILURES:
+                        self._retry_at = time.monotonic() + self._COOLDOWN_S
+                        logger.warning("Mooncake RPC unavailable, skipping new prefix lookups for 10 seconds")
+                    elif probe:
+                        self._retry_at = 0.0
+                        logger.info("Resuming Mooncake prefix lookups")
+
+
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
     shared_pool = None
+    _lookup_circuit: _MooncakeLookupCircuit | None = None
 
     def __init__(
         self,
@@ -247,6 +290,8 @@ class BaseKVPoolWorker(ABC):
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
+        if self.backend_name == "mooncake" and not use_layerwise:
+            self._lookup_circuit = _MooncakeLookupCircuit()
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
@@ -1130,7 +1175,7 @@ class BaseKVPoolWorker(ABC):
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                res = self._lookup_exists(keys)
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1262,11 +1307,16 @@ class BaseKVPoolWorker(ABC):
             return [key]
         return self._expand_lookup_keys_by_rank([key], group_id)
 
+    def _lookup_exists(self, keys: list[str]) -> list[int]:
+        if self._lookup_circuit is None or not keys:
+            return self.m_store.exists(keys)
+        return self._lookup_circuit.lookup(self.m_store.exists, keys)
+
     def _iter_present_lookup_candidates(self, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
         """Yield a candidate's index when all of its rank keys exist."""
         if not keys:
             return
-        values = self.m_store.exists(keys)
+        values = self._lookup_exists(keys)
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
         offset = 0
@@ -1433,7 +1483,7 @@ class BaseKVPoolWorker(ABC):
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = self._lookup_exists(multi_tp_keys)
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(

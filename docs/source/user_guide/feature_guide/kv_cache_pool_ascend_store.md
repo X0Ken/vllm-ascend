@@ -1751,6 +1751,14 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | 800I/800T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
 | 800 I/T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
 
+### Mooncake lookup recovery
+
+After three consecutive RPC failures or timeouts, non-layerwise Mooncake
+workers treat new prefix lookups through the standard worker as cache misses
+for 10 seconds. The next lookup probes the store. A successful response
+resumes lookups. Ordinary key misses do not trigger this cooldown. Already
+scheduled transfers and save checks continue to use the store directly.
+
 ### QoS Configuration
 
 Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. If `qos_priority` is omitted, the connector leaves the backend environment as configured. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.

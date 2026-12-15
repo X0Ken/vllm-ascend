@@ -2693,6 +2693,22 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False), expected_scheduler)
                 self.assertEqual(worker.lookup(32, ["h0", "h1"], use_layerwise=False), expected_lookup)
 
+    def test_mooncake_lookup_outage_preserves_transfers_and_recovers(self):
+        worker = make_worker(self, extra_config={"backend": "mooncake"})
+        exists = worker.m_store.exists
+        exists.side_effect = [[-704], [-900], [0], [-901], [-900], [-900], [1]]
+        with patch.object(time, "monotonic", return_value=100.0) as clock:
+            for _ in range(7):
+                self.assertEqual(list(worker._iter_present_lookup_candidates(["key"], [1])), [])
+            self.assertEqual(exists.call_count, 6)
+            # The same SDK remains available for save checks and accepted loads.
+            self.assertEqual(worker.m_store.exists(["save"]), [1])
+            exists.side_effect = None
+            exists.return_value = [1]
+            clock.return_value = 111.0
+            self.assertEqual(list(worker._iter_present_lookup_candidates(["key"], [1])), [0])
+            self.assertEqual(worker._lookup_exists(["next"]), [1])
+
     def test_lookup_layerwise(self):
         worker = make_worker(self, use_layerwise=True)
         worker.m_store.exists.return_value = [1, 1, 1, 1]
