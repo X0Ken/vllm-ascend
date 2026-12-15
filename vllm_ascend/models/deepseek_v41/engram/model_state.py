@@ -95,6 +95,7 @@ class EngramModelState(AscendModelState):
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             max_num_local_reqs *= 2
         self._replay_start = CpuGpuBuffer(max_num_local_reqs, dtype=torch.int32, device=device, pin_memory=False)
+        self._zero_replay_start = torch.zeros_like(self._replay_start.gpu)
         self._global_replay_start = CpuGpuBuffer(self.max_num_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
@@ -172,47 +173,46 @@ class EngramModelState(AscendModelState):
             input_batch.is_prefilling_np[:num_reqs],
             self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
             0,
-        ).astype(np.int32)
-        has_replay = bool(replay_np.any())
-        needs_decoder_replay_upload = self.decoder_replay_state is not None and (
-            self.decoder_replay_state.slots is None or (cudagraph_mode == CUDAGraphMode.NONE and not for_capture)
         )
-        replay_start = None
-        if has_replay or needs_decoder_replay_upload:
-            self._replay_start.np[:metadata_num_reqs].fill(0)
+        has_replay_start = bool(replay_np.any())
+        if has_replay_start:
             self._replay_start.np[:num_reqs] = replay_np
-            self._replay_start.copy_to_gpu(metadata_num_reqs)
-            replay_start = self._replay_start.gpu[:metadata_num_reqs]
+            self._replay_start.np[num_reqs:metadata_num_reqs].fill(0)
+            replay_start = self._replay_start.copy_to_gpu(metadata_num_reqs)
+        else:
+            # The decoder compactor still needs encoder floors even on a
+            # cold prefill. Keep the zeros separate from the live hit buffer.
+            replay_start = self._zero_replay_start[:metadata_num_reqs]
         pcp_context = None
         if self.pcp_manager is not None and not input_batch.is_dummy:
             pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
         if pcp_context is not None:
             assert self.pcp_manager is not None
-            global_batch = pcp_context.global_batch
-            global_reqs = global_batch.num_reqs
-            global_replay_np = np.where(
-                global_batch.is_prefilling_np[:global_reqs],
-                self._replay_start_np[global_batch.idx_mapping_np[:global_reqs]],
-                0,
-            ).astype(np.int32)
-            self._global_replay_start.np[:global_reqs] = global_replay_np
-            self._global_replay_start.copy_to_gpu(global_reqs)
-            if replay_window > 0 and global_replay_np.any() and cacheable_groups.numel() > 0:
-                _pad_v2_replayed_slots_kernel[(global_reqs,)](
-                    pcp_context.global_slot_mappings,
-                    pcp_context.global_slot_mappings.stride(0),
-                    cacheable_groups,
-                    global_batch.query_start_loc,
-                    global_batch.positions,
-                    self._global_replay_start.gpu,
-                    replay_window,
-                    PAD_SLOT_ID,
-                    NUM_GROUPS=cacheable_groups.numel(),
-                    BLOCK=1024,
+            if replay_window > 0 and cacheable_groups.numel() > 0:
+                global_batch = pcp_context.global_batch
+                global_reqs = global_batch.num_reqs
+                global_replay_np = np.where(
+                    global_batch.is_prefilling_np[:global_reqs],
+                    self._replay_start_np[global_batch.idx_mapping_np[:global_reqs]],
+                    0,
                 )
-                self.pcp_manager.refresh_gathered_slot_mappings(slot_mappings)
-        elif replay_window > 0 and has_replay and cacheable_groups.numel() > 0:
-            assert replay_start is not None
+                if global_replay_np.any():
+                    self._global_replay_start.np[:global_reqs] = global_replay_np
+                    global_start = self._global_replay_start.copy_to_gpu(global_reqs)
+                    _pad_v2_replayed_slots_kernel[(global_reqs,)](
+                        pcp_context.global_slot_mappings,
+                        pcp_context.global_slot_mappings.stride(0),
+                        cacheable_groups,
+                        global_batch.query_start_loc,
+                        global_batch.positions,
+                        global_start,
+                        replay_window,
+                        PAD_SLOT_ID,
+                        NUM_GROUPS=cacheable_groups.numel(),
+                        BLOCK=1024,
+                    )
+                    self.pcp_manager.refresh_gathered_slot_mappings(slot_mappings)
+        elif replay_window > 0 and has_replay_start and cacheable_groups.numel() > 0:
             _pad_v2_replayed_slots_kernel[(num_reqs,)](
                 slot_mappings,
                 slot_mappings.stride(0),
@@ -230,8 +230,7 @@ class EngramModelState(AscendModelState):
         # the optional ori_topk_length input changes the graph attention path
         # even when every boundary is zero. Real replay steps still carry the
         # padded, graph-shaped buffer above.
-        if model_specific_attn_metadata is None and has_replay:
-            assert replay_start is not None
+        if model_specific_attn_metadata is None and has_replay_start:
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
         attn_metadata = super().prepare_attn(
             input_batch,
@@ -245,14 +244,13 @@ class EngramModelState(AscendModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         if self.decoder_replay_state is not None:
-            encoder_replay_start = replay_start if replay_start is not None else self._replay_start.gpu
             self.decoder_replay_state.prepare(
                 DecoderReplayInputs(
                     input_batch,
                     block_tables,
                     slot_mappings,
                     attn_groups,
-                    encoder_replay_start,
+                    replay_start,
                     self.pcp_context,
                     metadata_producer_stream=(
                         self.device_metadata.executor.stream if self.device_metadata is not None else None
