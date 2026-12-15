@@ -112,7 +112,7 @@ class HardwareCapability(Enum):
     DSV41_SWA_CACHE_FUSION = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
-    # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
+    # Separate shared-block inverse-rotation MatMul followed by a chunked fused gate.
     ENGRAM_ROTATED_GATE = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
@@ -476,6 +476,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
                 HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
                 HardwareCapability.DSV41_SWA_CACHE_FUSION,
+                HardwareCapability.ENGRAM_ROTATED_GATE,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is
