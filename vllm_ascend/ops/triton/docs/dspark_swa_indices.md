@@ -1,5 +1,16 @@
 # dspark_swa_indices
 
+## DeepSeek V4.1 logical indices
+
+For noncausal V4.1 drafts, `build_dspark_swa_indices_triton` writes logical
+positions and visible lengths into optional caller-owned `outputs`. Each buffer
+must be contiguous int32 on the query device, with shapes
+`[num_tokens, 1, index_width]` and `[num_tokens, 1]`. The two buffers must be
+disjoint from each other and the inputs. The V4.1 builder allocates stable
+storage on its first use and passes active slices on later steps. This keeps
+the captured addresses stable and avoids two copies. The eager fallback
+continues to copy both results into the persistent buffers.
+
 ## Description
 
 - **Function**: Builds the non-causal visible-slot indices and visible lengths for DSpark (DeepSeek V4.1) parallel drafting over a paged sliding-window attention (SWA) cache. It replaces the eager ~15-op torch chain (`arange` / `sub` / `clamp` / `floordiv` / `gather` / `where` / `repeat_interleave` / `copy_` ...) in `build_dspark_swa_indices` of `vllm_ascend/attention/dsa_v1.py` with a single fused Triton kernel.
