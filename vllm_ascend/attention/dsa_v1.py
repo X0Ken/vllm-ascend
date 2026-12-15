@@ -587,6 +587,7 @@ def build_dspark_swa_indices(
     buffer: torch.Tensor | None = None,
     *,
     use_logical_indices: bool = False,
+    logical_outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_query_per_req: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build DSpark non-causal visible slot ids for a paged SWA cache.
@@ -628,6 +629,7 @@ def build_dspark_swa_indices(
             num_decode_tokens,
             index_width,
             window_size,
+            outputs=logical_outputs,
         )
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]

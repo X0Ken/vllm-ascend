@@ -1498,6 +1498,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
+            outputs = None
+            if self._dspark_swa_indices is not None:
+                assert self._dspark_swa_lengths is not None
+                outputs = (
+                    self._dspark_swa_indices[: req.num_actual_tokens],
+                    self._dspark_swa_lengths[: req.num_actual_tokens],
+                )
             req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
                 common.block_table_tensor[: req.num_reqs],
                 self.vllm_config.speculative_config.num_speculative_tokens,
@@ -1507,6 +1514,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.seq_lens,
                 req.num_actual_tokens,
                 use_logical_indices=True,
+                logical_outputs=outputs,
                 num_query_per_req=self._dspark_num_query_per_req,
             )
             # Full draft graphs retain these addresses from capture. Rebuild
@@ -1519,12 +1527,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._dspark_swa_lengths = req.ori_topk_length.new_empty(
                     (self._max_tokens, *req.ori_topk_length.shape[1:])
                 )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+            # The first call and the eager fallback still return temporary tensors.
+            if outputs is None or req.ori_sparse_indices is not outputs[0]:
+                indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
+                assert self._dspark_swa_lengths is not None
+                lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
+                indices_view.copy_(req.ori_sparse_indices)
+                lengths_view.copy_(req.ori_topk_length)
+                req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":

@@ -50,18 +50,26 @@ def build_dspark_swa_indices_triton(
     num_tokens: int,
     index_width: int,
     window_size: int,
+    *,
+    outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build request-local DSpark SWA indices with one kernel launch."""
-    indices = torch.empty(
-        (num_tokens, 1, index_width),
-        dtype=torch.int32,
-        device=query_start_loc.device,
-    )
-    lengths = torch.empty(
-        (num_tokens, 1),
-        dtype=torch.int32,
-        device=query_start_loc.device,
-    )
+    """Write logical indices and lengths into optional, disjoint graph-stable buffers."""
+    shapes = ((num_tokens, 1, index_width), (num_tokens, 1))
+    if outputs is None:
+        indices = torch.empty(shapes[0], dtype=torch.int32, device=query_start_loc.device)
+        lengths = torch.empty(shapes[1], dtype=torch.int32, device=query_start_loc.device)
+    else:
+        for out, shape in zip(outputs, shapes, strict=True):
+            if (
+                out.shape != shape
+                or not out.is_contiguous()
+                or out.device != query_start_loc.device
+                or out.dtype != torch.int32
+            ):
+                raise ValueError(
+                    f"Expected contiguous int32 DSpark buffer of shape {shape} on {query_start_loc.device}"
+                )
+        indices, lengths = outputs
     if num_tokens == 0:
         return indices, lengths
 
