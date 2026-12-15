@@ -436,6 +436,36 @@ class AscendDSAV41Impl:
             and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
         )
 
+    def _try_write_fused_swa_cache(self, attn, metadata, projected_kv, cos, sin) -> bool:
+        # Restrict fusion to the A2 decode range with measured graph improvements.
+        # Replicated PCP must gather through the baseline cache writer.
+        if (
+            not HAS_TRITON
+            or not get_current_hardware_profile().supports(HardwareCapability.DSV41_SWA_CACHE_FUSION)
+            or metadata.num_prefills
+            or metadata.num_decodes != metadata.num_reqs
+            or metadata.global_metadata is not None
+            or getattr(attn, "packed_cache_ops", None) is not None
+            or projected_kv.ndim != 2
+            or not 48 <= projected_kv.shape[0] <= 96
+            or projected_kv.shape[1] != attn.head_dim
+        ):
+            return False
+        norm = attn.kv_norm
+        if getattr(norm, "bias_loaded", False):
+            return False
+        weight = getattr(norm, "weight", None)
+        eps = getattr(norm, "variance_epsilon", None)
+        if weight is None or eps is None:
+            return False
+
+        from vllm_ascend.ops.triton.dsv41_swa_cache import dsv41_rmsnorm_rope_cache
+
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        return dsv41_rmsnorm_rope_cache(
+            projected_kv, weight, cos, sin, cache, metadata.slot_mapping, eps, attn.nope_head_dim
+        )
+
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
         kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
@@ -640,12 +670,18 @@ class AscendDSAV41Impl:
         main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
-            if start_swa_cache_write is not None:
-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
-            elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            fused = (
+                not write_cache_on_main
+                and start_swa_cache_write is None
+                and self._try_write_fused_swa_cache(attn, swa_metadata, kv, cos, sin)
+            )
+            if not fused:
+                kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+                self._apply_rotary(attn, kv, cos, sin)
+                if start_swa_cache_write is not None:
+                    finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                elif not write_cache_on_main:
+                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:

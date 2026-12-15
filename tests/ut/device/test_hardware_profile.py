@@ -69,6 +69,9 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
+        HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
+        HardwareCapability.DSV41_SWA_CACHE_FUSION,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
