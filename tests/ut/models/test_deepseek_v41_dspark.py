@@ -34,6 +34,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+from vllm_ascend.ops import rope_dsv4
 
 
 @pytest.mark.parametrize(
@@ -690,6 +691,26 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, na
     # The draft keeps its layers in a ModuleDict, so the packing helper must get
     # the modules themselves; only the FlashMLA lane may pack at all.
     assert packed == ([list(layers.values())] if native_flashmla else [])
+
+
+def test_context_kv_rotates_only_the_tail_in_the_normalized_buffer(monkeypatch):
+    kv = torch.arange(24, dtype=torch.float32).view(2, 3, 4)[:, 1, :]
+    normalized = kv + 1
+    expected = normalized.clone()
+    expected[:, 2:].neg_()
+    rotary = rope_dsv4.ComplexExpRotaryEmbedding.__new__(rope_dsv4.ComplexExpRotaryEmbedding)
+    torch.nn.Module.__init__(rotary)
+    rotary.layername = "draft"
+    monkeypatch.setattr(rope_dsv4.torch_npu, "npu_rotary_mul", lambda x, *args, **kwargs: -x, raising=False)
+    attn = SimpleNamespace(
+        kv_norm=lambda x: normalized, nope_head_dim=2, rope_head_dim=2, head_dim=4, rotary_emb=rotary
+    )
+    rope = ({"draft": None}, {"draft": None})
+
+    result = DeepseekV41DSparkModel._project_shared_kv(None, kv, torch.arange(2), attn, rope)
+
+    torch.testing.assert_close(result, expected[:, None, :])
+    assert result.data_ptr() == normalized.data_ptr()
 
 
 @pytest.mark.parametrize("native_flashmla", [True, False])
