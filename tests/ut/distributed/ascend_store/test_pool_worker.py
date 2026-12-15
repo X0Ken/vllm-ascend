@@ -2677,6 +2677,35 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         done_s, done_r = worker.get_finished(set(), meta)
         self.assertEqual(done_s, set())
 
+    def test_bind_retires_only_the_old_save_attempt(self):
+        worker = make_worker(self, kv_role="kv_both", extra_config={"load_async": False})
+        sender = KVCacheStoreSendingThread.__new__(KVCacheStoreSendingThread)
+        sender.done_task_lock = threading.RLock()
+        sender._saved_offsets = {"retry": 128, "old": 32, "running": 16}
+        sender._retry_token_ids = {"retry": (128, [1])}
+        sender.stored_requests = {"retry": {-1}}
+        sender._next_local_store_job_id = -2
+        sender.finished_requests = set()
+        worker.kv_send_thread = sender
+        worker.kv_recv_thread = None
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = worker
+        connector.use_layerwise = False
+        preempted = {"retry", "old"}
+        meta = AscendConnectorMetadata(preempted)
+        job = SimpleNamespace(req_id="retry", store_job_id=None)
+        meta.requests = [job, SimpleNamespace(req_id="running")]
+        connector.bind_connector_metadata(meta)
+        self.assertEqual(sender.get_saved_offset("retry"), 0)
+        self.assertNotIn("retry", sender._retry_token_ids)
+        self.assertFalse(sender.is_stored_request("retry"))
+        sender.add_stored_request(job)
+        sender.record_saved_offset(job, 64)
+        worker.get_finished(set(), meta)
+        self.assertEqual(sender._saved_offsets, {"retry": 64, "running": 16})
+        self.assertTrue(sender.is_stored_request("retry"))
+        self.assertEqual(preempted, {"retry", "old"})
+
     def test_lookup_scheduler_hits_and_errors(self):
         cases = [
             ("all cached", [1, 1], StoreLookupResult(32), 32),

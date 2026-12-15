@@ -1069,15 +1069,31 @@ class BaseKVPoolWorker(ABC):
         )
         self._previous_save_batch = None
 
+    def _retire_preempted_saves(self, req_ids: set[str]) -> None:
+        sender = self.kv_send_thread
+        for req_id in req_ids:
+            if isinstance(sender, (KVCacheStoreSendingThread, KVCacheStoreLayerSendingThread)):
+                sender.delete_finished_stored_request(req_id)
+            if isinstance(sender, KVCacheStoreSendingThread):
+                sender.reset_saved_request(req_id)
+                self._retired_store_req_ids.discard(req_id)
+
+    def prepare_readmitted_saves(self, meta: AscendConnectorMetadata) -> None:
+        """Clear old bulk save offsets before the new allocation can be saved."""
+        if self.load_async or not isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
+            return
+        # With synchronous loads, a preempted ID in this step's transfer
+        # requests already refers to its new allocation. Leave the original
+        # SchedulerOutput set untouched and drain only abandoned IDs later.
+        readmitted = meta.preempted_req_ids.intersection(req.req_id for req in meta.requests)
+        if readmitted:
+            self._retire_preempted_saves(readmitted)
+            meta.preempted_req_ids = meta.preempted_req_ids - readmitted
+
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
         if self.kv_send_thread is not None:
             send_thread = self.kv_send_thread
-            for req_id in meta.preempted_req_ids:
-                if isinstance(send_thread, (KVCacheStoreSendingThread, KVCacheStoreLayerSendingThread)):
-                    send_thread.delete_finished_stored_request(req_id)
-                if isinstance(send_thread, KVCacheStoreSendingThread):
-                    send_thread.reset_saved_request(req_id)
-                    self._retired_store_req_ids.discard(req_id)
+            self._retire_preempted_saves(meta.preempted_req_ids)
             if isinstance(send_thread, KVCacheStoreSendingThread):
                 for req_id in finished_req_ids:
                     if send_thread.is_stored_request(req_id):
