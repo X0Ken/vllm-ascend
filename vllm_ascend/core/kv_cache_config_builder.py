@@ -273,7 +273,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
+            parallel = getattr(vllm_config, "parallel_config", None)
+            # Remote KV connectors expect the original layer group identities.
+            compact = (
+                getattr(vllm_config, "kv_transfer_config", None) is None
+                and parallel is not None
+                and parallel.tensor_parallel_size == 8
+                and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+                and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+                and vllm_config.cache_config.block_size == 128
+                and get_current_hardware_profile().supports(HardwareCapability.DSV41_COMPACT_KV)
+            )
+            return group_layer_configs(configs, compact=compact)
 
         def default_groups(config, layouts):
             native = super(AscendKVCacheConfigBuilder, self).get_kv_cache_groups(
