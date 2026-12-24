@@ -10,6 +10,7 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -18,6 +19,7 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     make_folded_index_cache_spec,
     make_index_cache_spec,
@@ -69,6 +71,20 @@ class DeepseekV41Indexer(nn.Module):
         main_q_projection,
     ):
         super().__init__()
+        # Only the TP8 DSpark K5 decode graph has been qualified. Candidate
+        # buffers stay rank-local, so pipeline transport must never see them.
+        parallel = getattr(vllm_config, "parallel_config", None)
+        spec = getattr(vllm_config, "speculative_config", None)
+        self.shard_qli = (
+            parallel is not None
+            and parallel.tensor_parallel_size == 8
+            and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and spec is not None
+            and spec.method == "dspark"
+            and spec.num_speculative_tokens == 5
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_TP_QLI)
+        )
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.compress_ratio = compress_ratio
@@ -335,6 +351,31 @@ class DeepseekV41Indexer(nn.Module):
         cu_seqlens_q = source_metadata.query_start_loc
         seqused_k = source_metadata.cache_seq_lens
         residual = source_metadata.cmp_residual
+        block_table = source_metadata.block_table
+        shard = (
+            self.shard_qli
+            and source_metadata.num_reqs == 8
+            and source_metadata.max_query_len == 6
+            and quantized_query.shape[0] == 48
+            and torch.npu.is_current_stream_capturing()
+        )
+        if shard:
+            group = get_tp_group()
+            rows = source_metadata.num_reqs // group.world_size
+            start = group.rank_in_group * rows
+            reqs = slice(start, start + rows)
+            width = source_metadata.max_query_len
+            local = slice(start * width, (start + rows) * width)
+            cu_seqlens_q = cu_seqlens_q[start : start + rows + 1] - cu_seqlens_q[start : start + 1]
+            seqused_k = seqused_k[reqs]
+            residual = residual[reqs] if residual is not None else None
+            block_table = block_table[reqs]
+            quantized_query = quantized_query[local]
+            query_scale = query_scale[local]
+            weights = weights[local]
+            # Candidate producers and consumers use the same local prefix of the shared buffer.
+            candidates = candidates[: rows * width] if candidates is not None else None
+            candidate_lengths = candidate_lengths[: rows * width] if candidate_lengths is not None else None
         common = dict(
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,
@@ -366,6 +407,17 @@ class DeepseekV41Indexer(nn.Module):
                 max_seqlen_k=source_metadata.max_cache_seq_len,
                 **common,
             )
+        elif shard:
+            op_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                quantized_query.shape[1],
+                1,
+                quantized_query.shape[2],
+                topk,
+                2,
+                batch_size=rows,
+                max_seqlen_k=source_metadata.max_cache_seq_len,
+                **common,
+            )
         selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
             quantized_query,
             key,
@@ -374,7 +426,7 @@ class DeepseekV41Indexer(nn.Module):
             key_scale,
             topk,
             2,
-            block_table=source_metadata.block_table,
+            block_table=block_table,
             metadata=op_metadata,
             candidate_topk_index=candidates if uses_candidate_filter else None,
             candidate_block_length=candidate_block_length,
@@ -385,6 +437,8 @@ class DeepseekV41Indexer(nn.Module):
         )
         if is_candidate_source and candidate_lengths is not None:
             candidate_lengths.copy_(candidate_len)
+        if shard:
+            selected = tensor_model_parallel_all_gather(selected.contiguous(), dim=0)
         sel2d = selected.squeeze(1)
         if _can_use_fast_indexer_sort(
             sel2d,
