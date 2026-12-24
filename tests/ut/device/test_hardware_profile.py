@@ -72,6 +72,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
         HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
         HardwareCapability.DSV41_SWA_CACHE_FUSION,
+        HardwareCapability.DSV41_TP_QLI,
         HardwareCapability.ENGRAM_ROTATED_GATE,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES

@@ -110,6 +110,7 @@ class HardwareCapability(Enum):
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
     DSV41_PACKED_CACHE = auto()
     DSV41_SWA_CACHE_FUSION = auto()
+    DSV41_TP_QLI = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
     # Separate shared-block inverse-rotation MatMul followed by a chunked fused gate.
@@ -476,6 +477,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
                 HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
                 HardwareCapability.DSV41_SWA_CACHE_FUSION,
+                HardwareCapability.DSV41_TP_QLI,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
