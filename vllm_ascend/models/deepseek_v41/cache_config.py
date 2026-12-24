@@ -164,7 +164,7 @@ def _draft_layer_number(name):
     return int(("." + name).rsplit(".mtp.", 1)[1].split(".", 1)[0])
 
 
-def get_layer_tuples(specs):
+def get_layer_tuples(specs, *, compact=False):
     """Return DSV4-style ordered layer tuples and their physical page sizes."""
     mla = {name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)}
     state = sorted((name for name, spec in specs.items() if isinstance(spec, CircularBufferSpec)), key=_layer_number)
@@ -201,62 +201,61 @@ def get_layer_tuples(specs):
         )
         layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
         page_sizes.append(capacity)
+    # Pair two half-width C2 sources and share only full pages with the sliding windows.
+    if compact and len(full) == 4 and len(state) == len(draft_swa) == 3 and len(target_swa) == 40:
+        units = [tuple(n for n in names if n in mla) for names in layer_tuples]
+        widths = [sum(specs[n].unpadded_page_size_bytes for n in names) for names in units]
+        if (
+            widths == [widths[0]] * 3 + [2 * widths[0]]
+            and max(page_sizes) == widths[-1]
+            and min(page_sizes) > widths[0]
+        ):
+            aliases = state, target_swa, draft_swa
+            pages = [units[0] + units[1], units[3], units[2]]
+            for i in range(2):
+                pages[i] += tuple(n for family in aliases for n in family[i::2])
+            return [widths[-1], widths[-1], widths[2]], pages
     return page_sizes, layer_tuples
 
 
-def _group_layer_specs(specs):
+def _group_layer_specs(specs, *, compact=False):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
         return [{name: spec} for name, spec in specs.items()]
-    page_sizes, layer_tuples = get_layer_tuples(specs)
+    page_sizes, layer_tuples = get_layer_tuples(specs, compact=compact)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
-        kv_name, index_name, *rest = layer_tuple
-        folded_name = index_name + "_folded"
-        has_folded = folded_name in rest
-        aliases = rest[1:] if has_folded else rest
-        kv_bytes = specs[kv_name].unpadded_page_size_bytes
-        index_bytes = specs[index_name].unpadded_page_size_bytes
-        padded[kv_name] = replace(specs[kv_name], page_size_padded=kv_bytes)
-        padded[index_name] = replace(
-            specs[index_name], page_size_padded=index_bytes if has_folded else page_size - kv_bytes
-        )
-        if has_folded:
-            padded[folded_name] = replace(specs[folded_name], page_size_padded=page_size - kv_bytes - index_bytes)
-        padded.update((name, replace(specs[name], page_size_padded=page_size)) for name in aliases)
+        sources = [n for n in layer_tuple if isinstance(specs[n], AscendMLAAttentionSpec)]
+        left = page_size
+        for name in sources:
+            size = left if name == sources[-1] else specs[name].unpadded_page_size_bytes
+            padded[name] = replace(specs[name], page_size_padded=size)
+            left -= size
+        for name in layer_tuple[len(sources) :]:
+            padded[name] = replace(specs[name], page_size_padded=page_size)
 
-    mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
-    state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
-    # A decoder-only PP stage has no compression state buffers.
-    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
-
-    # Transpose the physical tuples. Each scheduler SWA group takes one layer
-    # from every tuple, so its members use distinct slots at the same block ID.
-    swa_columns = [
-        [
-            name
-            for name in layer_tuple
-            if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." not in f".{name}"
+    groups = [{n: spec for n, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)}]
+    # Transpose each family so layers in one group use disjoint physical slots.
+    for cls, draft in (
+        (CircularBufferSpec, False),
+        (AscendSlidingWindowMLASpec, False),
+        (AscendSlidingWindowMLASpec, True),
+    ):
+        columns = [
+            [
+                n
+                for n in names
+                if isinstance(padded[n], cls) and (cls is CircularBufferSpec or (".mtp." in f".{n}") == draft)
+            ]
+            for names in layer_tuples
         ]
-        for layer_tuple in layer_tuples
-    ]
-    # Stage-local SWA counts need not be divisible by the number of KV sources.
-    for names in zip_longest(*swa_columns):
-        groups.append({name: padded[name] for name in names if name is not None})
-
-    draft_names = [
-        name
-        for layer_tuple in layer_tuples
-        for name in layer_tuple
-        if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." in f".{name}"
-    ]
-    if draft_names:
-        groups.append({name: padded[name] for name in draft_names})
+        for row in zip_longest(*columns):
+            groups.append({n: padded[n] for n in row if n is not None})
     return groups
 
 
-def group_cache_specs(specs):
-    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
+def group_cache_specs(specs, *, compact=False):
+    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs, compact=compact)]
 
 
 def group_layer_configs(layer_configs):
@@ -294,7 +293,10 @@ def _get_worker_layer_tuples(groups):
         # Preserve main's independent slots for SWA-only backbones and drafts.
         _, slots = get_layer_tuples(specs)
         return [max(specs[name].page_size_bytes for name in names) for names in slots], slots
-    _, source_tuples = get_layer_tuples(specs)
+    # Compact layouts split three ring buffers across two scheduler groups.
+    # Reconstruct the same physical pages from the plan on every worker.
+    state_groups = sum(any(isinstance(specs[n], CircularBufferSpec) for n in group.layer_names) for group in groups)
+    _, source_tuples = get_layer_tuples(specs, compact=state_groups == 2)
     # A column's entries need distinct slots; different columns may alias.
     columns = [
         [tuple(name for name in names if isinstance(specs[name], AscendMLAAttentionSpec)) for names in source_tuples]

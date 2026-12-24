@@ -41,6 +41,7 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_group_view,
 )
 from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -177,7 +178,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
-            groups = make_cache_groups(group_cache_specs(kv_cache_spec))
+            parallel = getattr(vllm_config, "parallel_config", None)
+            # Remote KV connectors expect the original layer group identities.
+            compact = (
+                getattr(vllm_config, "kv_transfer_config", None) is None
+                and parallel is not None
+                and parallel.tensor_parallel_size == 8
+                and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+                and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+                and vllm_config.cache_config.block_size == 128
+                and get_current_hardware_profile().supports(HardwareCapability.DSV41_COMPACT_KV)
+            )
+            groups = make_cache_groups(group_cache_specs(kv_cache_spec, compact=compact))
 
         if groups is None:
             grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)

@@ -439,6 +439,26 @@ def test_production_layout_matches_design(config, runtime):
     assert sum(caches[n].is_contiguous() for n in padded if n.endswith(".swa_cache") and ".mtp." not in f".{n}") == 30
 
 
+def test_compact_dspark_pages_isolate_all_live_groups(runtime):
+    original = make_cache_config(26, draft_layers=3)
+    specs = {n: s for group in original.kv_cache_groups for n, s in group.kv_cache_spec.kv_cache_specs.items()}
+    groups = make_cache_groups(group_cache_specs(specs, compact=True))
+    assert get_deepseek_v41_pool_bytes_per_block(groups) == 369280
+    plan = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=len(groups) + 1)
+    _, views = allocate_cache_views(plan)
+    expected = []
+    for block, group in enumerate(groups, 1):
+        for name in group.layer_names:
+            cache = views[name]
+            for view in cache if isinstance(cache, tuple) else (cache,):
+                value = len(expected) + 1
+                view[block].fill_(value)
+                expected.append((view[block], value))
+    assert set(views) == set(specs)
+    for row, value in expected:
+        assert (row == value).all()
+
+
 def test_shared_slots_isolate_groups_and_recycled_ids(config, runtime):
     groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
     count = len(groups) + 1

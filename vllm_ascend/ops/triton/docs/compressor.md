@@ -14,6 +14,9 @@ indices. It returns BF16 pooled rows and updates the trailing state in place.
 `compressor_from_projected` accepts FP32 projected values/scores and packed
 request metadata, with optional gathered predecessor rows. It returns
 token-aligned BF16 rows; invalid page zero and unused token rows remain zero.
+Ring rows must be dense within each page. Adjacent pages may have trailing
+padding when sharing storage with long KV and index data. The kernels specialize
+on the physical page stride in elements and leave the padding untouched.
 The general entry permits page zero. See the wrapper docstrings for layouts.
 
 ## Runtime extents and specialization
