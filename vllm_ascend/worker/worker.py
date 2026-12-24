@@ -81,7 +81,11 @@ import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
-from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
+from vllm_ascend.compilation.static_kernel import (
+    capture_with_snapshot,
+    initialize_static_kernel_runtime,
+    release_static_kernels,
+)
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
@@ -1163,7 +1167,16 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            compilation = get_ascend_config().ascend_compilation_config
+            if self._static_kernel_runtime_initialized and compilation.static_kernel_snapshot_dir:
+                npugraph_memory_bytes = capture_with_snapshot(
+                    self.vllm_config,
+                    compilation,
+                    self.model_runner.kv_cache_config.num_blocks,
+                    self.model_runner.capture_model,
+                )
+            else:
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
