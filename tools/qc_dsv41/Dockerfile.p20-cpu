@@ -1,0 +1,19 @@
+FROM sha256:62fbca7c796c1b51d61adef97e46827d49f44a5a70b6be82acc120f25fd2ff82
+
+# Keep the P20 native extensions. Overlay only the tested Python modules.
+COPY vllm_ascend/models/deepseek_v41/indexer.py /vllm-workspace/vllm-ascend/vllm_ascend/models/deepseek_v41/indexer.py
+COPY vllm_ascend/device/hardware_profile.py /vllm-workspace/vllm-ascend/vllm_ascend/device/hardware_profile.py
+COPY vllm_ascend/core/kv_cache_config_builder.py /vllm-workspace/vllm-ascend/vllm_ascend/core/kv_cache_config_builder.py
+COPY vllm_ascend/models/deepseek_v41/cache_config.py /vllm-workspace/vllm-ascend/vllm_ascend/models/deepseek_v41/cache_config.py
+COPY vllm_ascend/ops/triton/compressor/compressor_triton.py /vllm-workspace/vllm-ascend/vllm_ascend/ops/triton/compressor/compressor_triton.py
+COPY vllm_ascend/worker/worker.py /vllm-workspace/vllm-ascend/vllm_ascend/worker/worker.py
+COPY vllm_ascend/compilation/static_kernel.py /vllm-workspace/vllm-ascend/vllm_ascend/compilation/static_kernel.py
+COPY vllm_ascend/ascend_config.py /vllm-workspace/vllm-ascend/vllm_ascend/ascend_config.py
+COPY tools/qc_dsv41/check_prompt_cpu.py /tmp/check_prompt_cpu.py
+COPY tools/qc_dsv41/patches/04-prompt-cpu.patch /tmp/04-prompt-cpu.patch
+RUN set -eu; \
+    cd /vllm-workspace/vllm; \
+    test "$(git rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca; \
+    git apply --check /tmp/04-prompt-cpu.patch; \
+    git apply /tmp/04-prompt-cpu.patch; \
+    rm /tmp/04-prompt-cpu.patch

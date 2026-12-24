@@ -42,3 +42,23 @@ docker build --network none --pull=false --build-arg REVISION="$(git rev-parse H
 # Inside the P19 runtime with the model mounted read-only at /model
 python3 /vllm-workspace/vllm-ascend/tools/qc_dsv41/check_control_spans.py /model
 ```
+
+## Long prompts on the P20 runtime
+
+The optional P20 image applies the CPU patch to vLLM core and overlays the
+eight Ascend modules used in the A2 TP8 tests. Build from this checkout with
+the pinned local P20 image available. The plugin wheel alone does not change
+vLLM core.
+
+```bash
+docker build --network none --pull=false -f tools/qc_dsv41/Dockerfile.p20-cpu \
+    -t vllm-ascend-qc-dsv41:p20-cpu .
+# In the resulting container with the 1214 model mounted at /model
+python3 /tmp/check_prompt_cpu.py /model
+```
+
+Use tokenizer mode `deepseek_v41`. Its byte-level decoder primes the stream
+with the last 32 prompt tokens when at least four ordinary tokens remain in
+that window and the decoded tail ends cleanly. Other decoders, incomplete
+UTF-8 endings and special-token-heavy tails keep the full prompt. Native signed int arrays use NumPy bounds checks. The prefix cache
+key format stays unchanged. Static snapshots remain opt-in.

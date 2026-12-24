@@ -1,0 +1,74 @@
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -90,6 +90,8 @@
+     added_vocab = tokenizer.get_added_vocab()
+
+     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
++        _qc_skip_ids = frozenset(added_vocab.values())
++
+         def apply_chat_template(
+             self,
+             messages: list[ChatCompletionMessageParam],
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -4,6 +4,7 @@
+ import time
+ import weakref
+ from abc import ABC, abstractmethod
++from array import array
+ from collections.abc import Mapping, Sequence
+ from concurrent.futures import Executor, Future, ThreadPoolExecutor
+ from contextlib import ExitStack
+@@ -12,6 +13,7 @@
+ from threading import Lock
+ from typing import TYPE_CHECKING, Any, Generic, overload
+
++import numpy as np
+ from typing_extensions import TypeVar
+
+ from vllm.exceptions import VLLMValidationError
+@@ -461,8 +463,13 @@
+         if not token_ids:
+             return
+
+-        max_input_id = max(token_ids)
+-        min_input_id = min(token_ids)
++        # P20 TokenBuffer stores native signed ints. Avoid boxing every ID.
++        if isinstance(token_ids, array) and token_ids.typecode == "i":
++            view = np.frombuffer(token_ids, dtype=np.intc)
++            min_input_id, max_input_id = int(view.min()), int(view.max())
++        else:
++            max_input_id = max(token_ids)
++            min_input_id = min(token_ids)
+
+         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
+         # self.model_config.get_vocab_size() is the model’s vocab size.
+--- a/vllm/v1/engine/detokenizer.py
++++ b/vllm/v1/engine/detokenizer.py
+@@ -194,7 +194,25 @@
+         # Look up DecodeStream on the module so backend patches (e.g. the
+         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
+         # are honored regardless of import order.
++        prompt = request.prompt_token_ids
++        # QC V4.1 uses a byte-level decoder. Keep enough trailing context
++        # for UTF-8 boundaries and retain full context for other decoders.
++        skip_ids = getattr(tokenizer, "_qc_skip_ids", None)
++        if (
++            prompt is not None
++            and len(prompt) > 32
++            and skip_ids is not None
++            and isinstance(self.tokenizer.decoder, tokenizers.decoders.ByteLevel)
++        ):
++            tail = list(prompt[-32:])
++            if sum(token not in skip_ids for token in tail) >= 4:
++                # An incomplete last code point can make DecodeStream emit
++                # the entire prefix on its next step. Preserve that behavior.
++                if not self.tokenizer.decode(
++                    tail, skip_special_tokens=self.skip_special_tokens
++                ).endswith("\ufffd"):
++                    prompt = tail
+         self.stream = tokenizers.decoders.DecodeStream(
+-            ids=request.prompt_token_ids,
++            ids=prompt,
+             skip_special_tokens=self.skip_special_tokens,
+         )
