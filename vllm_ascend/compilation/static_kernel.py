@@ -2,20 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import atexit
-import logging
+import hashlib
+import json
 import os
+import shutil
 import signal
+import tempfile
 from collections.abc import Callable
+from importlib.metadata import version
+from pathlib import Path
 
 import torch
+import torch_npu
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_node_count
+from vllm.distributed.parallel_state import get_node_count, get_world_group
+from vllm.logger import logger
 
 from vllm_ascend.ascend_config import AscendCompilationConfig
-
-logger = logging.getLogger(__name__)
 
 # TODO: Temporary workaround. Remove this static kernel blacklist once these ops are supported.
 STATIC_KERNEL_BLACKLIST = (
@@ -82,7 +87,9 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         nonlocal forward_started
         forward_started = True
         forward_fn(CUDAGraphMode.NONE)
-        torch.npu.synchronize()
+        # TorchNPU 2.13 collects operators inside a temporary graph.
+        if not torch.npu.is_current_stream_capturing():
+            torch.npu.synchronize()
 
     compile_static_kernel(collect, config=options)
     if not forward_started:
@@ -95,3 +102,80 @@ def release_static_kernels() -> None:
     from npugraph_ex._acl_concrete_graph.static_kernel import uninstall_static_kernel
 
     uninstall_static_kernel()
+
+
+def _snapshot_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted((root / "static_kernel").rglob("*")):
+        if path.is_file():
+            digest.update(str(path.relative_to(root)).encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def capture_with_snapshot(
+    vllm_config: VllmConfig, config: AscendCompilationConfig, num_blocks: int, capture: Callable[[], int]
+) -> int:
+    """Select one trusted installation for all local ranks, or populate it after normal capture."""
+    from npugraph_ex._acl_concrete_graph import static_kernel
+    from vllm.config.utils import hash_config
+
+    if not config.static_kernel_snapshot_dir or envs.VLLM_DISABLE_COMPILE_CACHE or get_node_count() != 1:
+        return capture()
+    world = get_world_group()
+    key = (
+        hash_config(vllm_config),
+        vllm_config.model_config.model,
+        vllm_config.model_config.max_model_len,
+        num_blocks,
+        vllm_config.compilation_config.cudagraph_capture_sizes,
+        version("vllm-ascend"),
+        torch.__version__,
+        torch_npu.__version__,
+        torch_npu.npu.utils.get_cann_version(),
+        torch_npu.npu.get_device_name(),
+        torch.are_deterministic_algorithms_enabled(),
+        torch_npu.npu._get_deterministic_level(),
+        STATIC_KERNEL_BLACKLIST,
+    )
+    root = Path(config.static_kernel_snapshot_dir)
+    target = root / hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    marker = target / "digest"
+    try:
+        valid = (target / "static_kernel/ai_core/config.ini").is_file() and marker.read_text() == _snapshot_digest(
+            target
+        )
+    except OSError:
+        valid = False
+    # All workers must agree before entering TorchNPU's collective compiler.
+    votes: list[object] = [None] * world.world_size
+    torch.distributed.all_gather_object(votes, (str(target), valid), group=world.cpu_group)
+    if all(vote == (str(target), True) for vote in votes):
+        torch_npu.npu._aclnn_reselect_static_kernel_with_path(str(target))
+        logger.info("Selected static kernel snapshot %s", target)
+        config.enable_static_kernel = False
+        try:
+            return capture()
+        finally:
+            config.enable_static_kernel = True
+
+    logger.info("Static kernel snapshot miss for %s", target)
+    result = capture()
+    install = getattr(static_kernel, "_current_install_path", None)
+    if (
+        world.rank == 0
+        and install
+        and not target.exists()
+        and (Path(install) / "static_kernel/ai_core/config.ini").is_file()
+    ):
+        try:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root) as temp:
+                stage = Path(temp) / "snapshot"
+                shutil.copytree(install, stage)
+                (stage / "digest").write_text(_snapshot_digest(stage))
+                stage.rename(target)
+                logger.info("Saved static kernel snapshot %s", target)
+        except OSError as exc:
+            logger.warning("Cannot save static kernel snapshot: %s", exc)
+    return result

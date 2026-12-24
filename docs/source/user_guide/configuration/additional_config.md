@@ -277,6 +277,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | ---- | ---- | ------- | ----------- |
 | `enable_npugraph_ex`               | bool | `True` | Whether to enable npugraph_ex backend.                                                 |
 | `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Suitable for scenarios where shape changes are minimal and some time is available for static kernel compilation. Works under both full-graph and piecewise cudagraph modes. |
+| `static_kernel_snapshot_dir` | str or null | `null` | Absolute path to a trusted persistent directory for single-node static kernel installations. Use a separate directory per image and model revision. Requires `enable_static_kernel=true`, `enable_npugraph_ex=false` and `enable_super_kernel=false`. Workers reuse a matching snapshot after checking its digest. Changes to the KV block count, capture sizes or runtime can trigger normal compilation. Disabled when the compile cache is disabled. |
 | `enable_super_kernel` | bool | Inherits `enable_static_kernel` | Whether to enable Super Kernel optimization. When omitted, it follows `enable_static_kernel`; set it explicitly to override that behavior. Super Kernel requires static kernel. |
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
