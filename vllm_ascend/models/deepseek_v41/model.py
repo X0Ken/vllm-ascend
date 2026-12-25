@@ -131,6 +131,14 @@ from .cache_config import (
     make_swa_cache_spec,
     uses_a5_packed_cache,
 )
+from .ced import (
+    CED_REPLAY_TOKENS,
+    CED_SOURCE_LAYER,
+    CED_TARGET_LAYERS,
+    CED_TRANSFER_MARKER,
+    get_ced_role,
+    is_producer_weight,
+)
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
 from .engram import (
@@ -1440,6 +1448,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
         quant_config = vllm_config.quant_config
         self.config = config
+        self.ced_role = get_ced_role(vllm_config)
+        if self.ced_role != "off":
+            if DeviceOperator.get_dsv41_packed_cache_ops() is not None:
+                raise ValueError("Experimental CED currently supports the A3 BF16 cache ABI only")
+            topology = build_layer_plan(config)
+            if (
+                config.num_hidden_layers != CED_TARGET_LAYERS
+                or config.sliding_window != CED_REPLAY_TOKENS
+                or max(config.kv_source_layer_ids) != CED_SOURCE_LAYER
+                or topology.layer(CED_SOURCE_LAYER).compress_ratio != 1
+                or any(layer > CED_SOURCE_LAYER for layer in config.engram_layer_ids)
+            ):
+                raise ValueError("Unsupported DeepSeek V4.1 CED split topology")
+        if self.ced_role == "prefill" and vllm_config.parallel_config.use_sequence_parallel_moe:
+            raise ValueError("CED producer currently requires sequence parallelism disabled")
         self.has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.device = current_platform.device_type
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
@@ -1470,7 +1493,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         else:
             self.embed_tokens = PPMissingLayer()
         self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
+            CED_SOURCE_LAYER + 1 if self.ced_role == "prefill" else config.num_hidden_layers,
             lambda prefix: self.decoder_layer_cls(
                 vllm_config, prefix, config=config, topk_indices_buffer=topk_indices_buffer
             ),
@@ -1711,7 +1734,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
-            self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
+            self.decoder_replay_layers = None if self.ced_role == "prefill" else make_decoder_replay(self, vllm_config)
             self.decoder_replay_layer_name: str | None = None
             if self.decoder_replay_layers is not None:
                 self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
@@ -2489,7 +2512,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         fusion_end = self.end_layer if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
+        if self.ced_role == "prefill":
+            fusion_end = CED_SOURCE_LAYER
         for layer in islice(self.layers, self.start_layer, self.end_layer):
+            if self.ced_role == "prefill" and layer.layer_idx == CED_SOURCE_LAYER:
+                # Stop after publishing the last global KV source. D owns the upper SWA.
+                if get_forward_context().attn_metadata is not None:
+                    layer.write_kv(hidden_states, pre_mix, positions, input_ids)
+                break
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
                 assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
@@ -2814,6 +2844,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self.model, "ced_role", "off") == "prefill":
+            weights = ((name, tensor) for name, tensor in weights if is_producer_weight(name))
         if not self.model.has_engram:
             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
         try:
@@ -2855,6 +2887,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
+        if logits is not None and getattr(self.model, "ced_role", "off") == "prefill":
+            eos = self.config.eos_token_id
+            eos_ids = eos if isinstance(eos, (tuple, list)) else [eos]
+            if CED_TRANSFER_MARKER in eos_ids or logits.shape[-1] <= CED_TRANSFER_MARKER:
+                raise ValueError("CED internal transfer marker conflicts with the tokenizer")
+            logits.fill_(float("-inf"))
+            logits[..., CED_TRANSFER_MARKER] = 0
         return logits
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

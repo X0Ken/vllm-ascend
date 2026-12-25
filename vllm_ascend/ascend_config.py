@@ -846,6 +846,10 @@ class AscendConfig:
     enable_dsv41_graph_external_metadata: bool = False
     # Shard the Engram projection output across TP ranks for replicated input rows.
     enable_dsv41_engram_wkv_tp: bool = False
+    # Experimental CED roles: off (default), prefill, decode.
+    dsv41_ced_role: Literal["off", "prefill", "decode"] = "off"
+    # CPU-side replay diagnostics for correctness runs; keep off for benchmarks.
+    dsv41_ced_trace: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

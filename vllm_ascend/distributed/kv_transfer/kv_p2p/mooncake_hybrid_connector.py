@@ -82,6 +82,30 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 # isort: on
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.named_cache_layout import (
+    CachePlane,
+    describe_plane,
+    plan_named_transfer,
+)
+
+
+def _named_transfer_enabled(vllm_config):
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    return isinstance(extra, dict) and extra.get("named_cache_transfer", False) is True
+
+
+def _named_cache_planes(kv_cache_config, kv_caches):
+    group_by_layer = {
+        name: index for index, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names
+    }
+    return [
+        describe_plane(name, index, group_by_layer[name], tensor, kv_cache_config.num_blocks)
+        for name, value in kv_caches.items()
+        for index, tensor in enumerate(as_kv_cache_tensors(value))
+    ]
+
+
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
 
@@ -107,6 +131,7 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
+    named_cache_planes: list[dict[str, Any]] = msgspec.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -230,6 +255,7 @@ class ReqMeta:
     remote_multi_nodes_meta_mapping: dict[str, dict[str, Any]]
     num_prompt_blocks: int
     remote_pcp_size: int = 1
+    local_block_offsets: list[int] | None = None
 
 
 @dataclass
@@ -530,6 +556,25 @@ class KVCacheRecvingThread(threading.Thread):
         self.ready_event = ready_event
 
         self.kv_caches = kv_caches
+        self.named_cache_transfer = _named_transfer_enabled(vllm_config)
+        self.named_local_planes = _named_cache_planes(kv_cache_config, kv_caches) if self.named_cache_transfer else []
+        self.named_remote_planes = {}
+        self.named_transfer_failure = None
+        # Both ordinary PD and CED rebuild SWA after receiving global KV.
+        # Draft SWA is also reconstructed from the replay's target states.
+        self.named_optional_names = frozenset(
+            name
+            for group in kv_cache_config.kv_cache_groups
+            if all(
+                isinstance(spec, SlidingWindowSpec)
+                for spec in (
+                    group.kv_cache_spec.kv_cache_specs.values()
+                    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+                    else (group.kv_cache_spec,)
+                )
+            )
+            for name in group.layer_names
+        ) | frozenset(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.kv_caches_base_addr: dict[str, dict[int, list[int]]] = SizedDict()
         self.kv_caches_base_addr[local_engine_id][local_handshake_port] = local_kv_caches_base_addr
         self.block_len_per_addr = block_len_per_addr
@@ -576,7 +621,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.kv_cache_config = kv_cache_config
         self.model_config = self.vllm_config.model_config
         self.use_mla = self.model_config.is_deepseek_mla
-        self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
+        self.use_compress = hasattr(self.vllm_config.model_config.hf_text_config, "compress_ratios") or hasattr(
+            self.vllm_config.model_config.hf_config, "compress_ratios"
+        )
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [
@@ -614,6 +661,8 @@ class KVCacheRecvingThread(threading.Thread):
         tp_num_need_pulls: int,
         remote_port_send_num: dict[int, RemotePortInfo] | None = None,
         all_task_done: bool = False,
+        cache_ready_event=None,
+        local_block_offsets=None,
     ):
         """Add a new request to the queue for processing."""
         if remote_port_send_num is None:
@@ -632,6 +681,8 @@ class KVCacheRecvingThread(threading.Thread):
                 "tp_num_need_pulls": tp_num_need_pulls,
                 "remote_port_send_num": remote_port_send_num,
                 "all_task_done": all_task_done,
+                "cache_ready_event": cache_ready_event,
+                "local_block_offsets": local_block_offsets,
             }
         )
 
@@ -641,7 +692,12 @@ class KVCacheRecvingThread(threading.Thread):
         Returns:
             A set of request IDs that have been completed.
         """
-        return self.task_tracker.get_and_clear_finished_requests()
+        finished = self.task_tracker.get_and_clear_finished_requests()
+        if getattr(self, "named_transfer_failure", None) is not None:
+            raise RuntimeError(
+                "Named KV transfer failed; refusing to use incomplete KV: " + self.named_transfer_failure
+            )
+        return finished
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
@@ -736,12 +792,17 @@ class KVCacheRecvingThread(threading.Thread):
 
         try:
             logger.debug("Starting to transfer KV cache for request %s.", remote_request_id)
+            cache_ready_event = req_meta.get("cache_ready_event")
+            if cache_ready_event is not None:
+                cache_ready_event.synchronize()
             if not self.use_hybrid:
                 self._transfer_kv_cache(req_meta)
             else:
                 self._transfer_kv_cache_all_groups(req_meta)
             logger.debug("Finished transferring KV cache for request %s.", remote_request_id)
-        except Exception:
+        except Exception as error:
+            if getattr(self, "named_cache_transfer", False):
+                self.named_transfer_failure = str(error)
             logger.exception("Failed to transfer KV cache for request %s.", remote_request_id)
         finally:
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
@@ -841,6 +902,28 @@ class KVCacheRecvingThread(threading.Thread):
             )
 
         req_start_time = time.perf_counter()
+        if getattr(self, "named_cache_transfer", False):
+            # Read-only cached planes are addressed by semantic layer/plane,
+            # never by the peer's physical group order or page stride.
+            planes = [p for p in self.named_local_planes if p.name not in self.named_optional_names]
+            local_destinations, remote_sources, lengths = plan_named_transfer(
+                planes,
+                self.named_remote_planes[(remote_engine_id, remote_handshake_port)],
+                local_block_ids,
+                remote_block_ids,
+                local_offsets=req_meta.get("local_block_offsets"),
+            )
+            ret = self.engine.batch_transfer_sync_read(session_id, local_destinations, remote_sources, lengths)
+            if ret < 0:
+                raise RuntimeError(f"Named Mooncake transfer failed: {ret}")
+            logger.info(
+                "Named KV transfer request=%s bytes=%d segments=%d elapsed_ms=%.3f",
+                remote_request_id,
+                sum(lengths),
+                len(lengths),
+                (time.perf_counter() - req_start_time) * 1000,
+            )
+            return
         src_list, dst_list, length_list = [], [], []
         for i in range(self.hma_group_size):
             if not remote_block_ids[i] or not local_block_ids[i]:
@@ -1191,6 +1274,12 @@ class KVCacheRecvingThread(threading.Thread):
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
                 self.remote_block_lens[engine_id][remote_handshake_port] = agent_meta.block_lens
                 self.remote_block_strides[engine_id][remote_handshake_port] = agent_meta.block_strides
+                if getattr(self, "named_cache_transfer", False):
+                    if not agent_meta.named_cache_planes:
+                        raise ValueError("Both peers must enable named_cache_transfer")
+                    self.named_remote_planes[(engine_id, remote_handshake_port)] = [
+                        CachePlane.from_dict(value) for value in agent_meta.named_cache_planes
+                    ]
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -1297,6 +1386,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_multi_nodes_meta_mapping=kv_transfer_params.get("remote_multi_nodes_meta_mapping", {}),
             num_prompt_blocks=kv_transfer_params.get("num_prompt_blocks", 0),
             remote_pcp_size=kv_transfer_params.get("remote_pcp_size", 1),
+            local_block_offsets=kv_transfer_params.get("_named_local_block_offsets"),
         )
 
 
@@ -1311,6 +1401,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         # (and `_role`), which `get_loaded_kv_cache_group_ids` reads.
         super().__init__(vllm_config, role, kv_cache_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
+        self._named_cache_transfer = _named_transfer_enabled(vllm_config)
         self._connector_metadata = MooncakeConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
@@ -1323,9 +1414,23 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = MooncakeConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        # vLLM main's scheduler uses this for skip_zeroing_group_ids.
-        # Mooncake restores the request's own transfer blocks.
-        return self._kv_cache_config.transfer_group_ids
+        groups = self._kv_cache_config.transfer_group_ids
+        if not getattr(self, "_named_cache_transfer", False):
+            return groups
+        # Named DMA skips the SWA and draft planes. Reporting them here
+        # would suppress the consumer's bounded replay and page zeroing.
+        draft = set(getattr(self._kv_cache_config, "dspark_draft_layer_names", ()))
+        loaded = []
+        for group_id in groups:
+            group = self._kv_cache_config.kv_cache_groups[group_id]
+            spec = group.kv_cache_spec
+            specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+            if spec.prefix_replay_tokens or all(isinstance(item, SlidingWindowSpec) for item in specs):
+                continue
+            if draft.intersection(group.layer_names):
+                continue
+            loaded.append(group_id)
+        return tuple(loaded)
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
@@ -1457,7 +1562,9 @@ class MooncakeConnectorScheduler:
 
         # hybrid model config
         self.use_hybrid = _uses_hybrid_cache(vllm_config, kv_cache_config.kv_cache_groups)
-        self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
+        self.use_compress = hasattr(self.vllm_config.model_config.hf_text_config, "compress_ratios") or hasattr(
+            self.vllm_config.model_config.hf_config, "compress_ratios"
+        )
 
         self.kv_cache_specs = []
         self.need_truncate = self.use_compress
@@ -1507,19 +1614,18 @@ class MooncakeConnectorScheduler:
         )
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
-        """D-side only. Returns N-1 for Mamba models since the decoder
-        always recomputes the last token and must start from h(N-1)."""
-        if self.need_truncate and num_prompt_tokens > 1:
-            return num_prompt_tokens - 1
-        return num_prompt_tokens
+        """Match the consumer scheduler's complete-block boundary before SWA replay."""
+        if not self.need_truncate or num_prompt_tokens <= 1:
+            return num_prompt_tokens
+        end = num_prompt_tokens - 1
+        if _named_transfer_enabled(getattr(self, "vllm_config", None)):
+            # Leave a nonempty producer prompt for sub-block requests. The
+            # consumer scheduler discards such a hit and computes it locally.
+            return max(1, end - end % self.block_size)
+        return end
 
     def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the last prompt token so the prefiller computes
-        h(N-1) instead of h(N). The decoder recomputes the last token to
-        derive h(N) correctly.
-
-        Guarded by ``_p_side_truncated`` to avoid repeated truncation if the
-        request is preempted and rescheduled."""
+        """Stop at the last transferable token, once even after preemption."""
         params = request.kv_transfer_params
         if (
             params is not None
@@ -1527,15 +1633,16 @@ class MooncakeConnectorScheduler:
             and not params.get("_p_side_truncated")
             and request.num_prompt_tokens > 1
         ):
+            end = self._state_prefill_token_count(request.num_prompt_tokens)
             if request.prompt_token_ids is not None:
-                request.prompt_token_ids.pop()
+                del request.prompt_token_ids[end:]
             elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-1]
+                request.prompt_embeds = request.prompt_embeds[:end]
             else:
                 return
 
-            request._all_token_ids.pop()
-            request.num_prompt_tokens -= 1
+            del request._all_token_ids[end:]
+            request.num_prompt_tokens = end
             request.max_tokens = 1
             hash_block_size = self.kv_cache_config.hash_block_size
             assert hash_block_size is not None
@@ -1617,6 +1724,11 @@ class MooncakeConnectorScheduler:
             if params.get("remote_block_ids"):
                 if all(p in params for p in ("remote_engine_id", "remote_host", "remote_port", "remote_request_id")):
                     local_block_ids = blocks.get_unhashed_block_ids_all_groups() if num_external_tokens > 0 else []
+                    if _named_transfer_enabled(self.vllm_config) and num_external_tokens > 0:
+                        full_block_ids = blocks.get_block_ids()
+                        params["_named_local_block_offsets"] = [
+                            len(full) - len(new) for full, new in zip(full_block_ids, local_block_ids)
+                        ]
                     # Get unhashed blocks to pull from remote.
                     self._reqs_need_recv[request.request_id] = (request, local_block_ids, num_external_tokens)
                 else:
@@ -1817,7 +1929,9 @@ class MooncakeConnectorWorker:
                 ssm_shape.numel() * ssm_nbytes,
             )
         self._mamba_ssm_size = mamba_ssm_size
-        self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
+        self.use_compress = hasattr(self.vllm_config.model_config.hf_text_config, "compress_ratios") or hasattr(
+            self.vllm_config.model_config.hf_config, "compress_ratios"
+        )
 
         # Handshake base port
         self.side_channel_port = (
@@ -1852,6 +1966,10 @@ class MooncakeConnectorWorker:
             self.tp_num_need_pulls = num_d_block_heads // num_p_block_heads
         self.local_remote_block_port_mapping: dict[str, list[list[int]] | None] = {}
         self.remote_port_send_num: dict[str, dict[int, RemotePortInfo]] = {}
+        # Consumed once when a received request is admitted on this worker.
+        self._received_prefix_states = SizedDict(
+            max_size=2 * getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1024) + 1
+        )
 
     def _get_prefill_decode_size(self, vllm_config: VllmConfig):
         # get prefill tp and dp size from extra config
@@ -1887,7 +2005,15 @@ class MooncakeConnectorWorker:
         self.block_len_per_addr: list[int] = []
         self.block_stride_per_addr: list[int] = []
         self.addr_group_idx: list[list[int]] = []
-        if not self.use_hybrid:
+        if _named_transfer_enabled(self.vllm_config):
+            if not self.use_hybrid:
+                raise ValueError("Named cache transfer currently requires a hybrid cache")
+            for plane in _named_cache_planes(self.kv_cache_config, kv_caches):
+                self.kv_caches_base_addr.append(plane.base)
+                self.block_len_per_addr.append(sum(length for _, length in plane.segments))
+                self.block_stride_per_addr.append(plane.stride)
+                self.addr_group_idx.append([plane.group])
+        elif not self.use_hybrid:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
                     kv_cache_tuple = [kv_cache_tuple]
@@ -1977,6 +2103,11 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
+            named_cache_planes=(
+                [plane.to_dict() for plane in _named_cache_planes(self.kv_cache_config, kv_caches)]
+                if _named_transfer_enabled(self.vllm_config) is True
+                else []
+            ),
         )
         self.xfer_handshake_metadata = metadata
 
@@ -2051,9 +2182,23 @@ class MooncakeConnectorWorker:
             )
         return done_sending, done_recving
 
+    def take_received_prefix_state(self, req_id: str) -> bool:
+        return self._received_prefix_states.pop(req_id, False)
+
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
+        cache_ready_event = None
+        if metadata.requests and _named_transfer_enabled(self.vllm_config):
+            # DMA runs outside PyTorch's compute stream. Order page zeroing
+            # before the receive without stalling the model worker thread.
+            cache_ready_event = torch.npu.Event()
+            cache_ready_event.record(torch.npu.current_stream())
         for req_id, meta in metadata.requests.items():
+            if _named_transfer_enabled(self.vllm_config):
+                # Admission happens only after get_finished reports completion.
+                # A no-op receive that merely ACKs a local full hit did not
+                # restore private state and must not suppress its replay writes.
+                self._received_prefix_states[req_id] = meta.num_external_tokens > 0
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
@@ -2103,6 +2248,12 @@ class MooncakeConnectorWorker:
                         remote_handshake_port=remote_handshake_port_list[i][0],
                         offset=i,
                         tp_num_need_pulls=pulls_per_stage,
+                        **({"cache_ready_event": cache_ready_event} if cache_ready_event is not None else {}),
+                        **(
+                            {"local_block_offsets": meta.local_block_offsets}
+                            if _named_transfer_enabled(self.vllm_config)
+                            else {}
+                        ),
                         all_task_done=(i == num_pulls - 1),
                     )
             else:  # TODO: support prefill context parallel and pipeline parallel open at the same time
@@ -2127,6 +2278,12 @@ class MooncakeConnectorWorker:
                         remote_handshake_port=remote_handshake_port_list[i][0],
                         offset=i,
                         tp_num_need_pulls=tp_num_need_pulls,
+                        **({"cache_ready_event": cache_ready_event} if cache_ready_event is not None else {}),
+                        **(
+                            {"local_block_offsets": meta.local_block_offsets}
+                            if _named_transfer_enabled(self.vllm_config)
+                            else {}
+                        ),
                         all_task_done=(i == tp_num_need_pulls * self._prefill_pp_size - 1),
                     )
 

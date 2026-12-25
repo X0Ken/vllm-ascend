@@ -79,12 +79,16 @@ class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Pass V4.1 replay boundaries to the SWA metadata builder."""
 
-    def __init__(self, replay_start: torch.Tensor):
+    def __init__(self, replay_start: torch.Tensor, received_prefix_state: torch.Tensor | None = None):
         self.replay_start = replay_start
+        self.received_prefix_state = received_prefix_state
 
     def get_extra_common_attn_kwargs(self, cache_group_idx: int, num_reqs: int) -> dict[str, Any]:
         del cache_group_idx
-        return {"replay_start": self.replay_start[:num_reqs]}
+        result = {"replay_start": self.replay_start[:num_reqs]}
+        if self.received_prefix_state is not None:
+            result["received_prefix_state"] = self.received_prefix_state[:num_reqs]
+        return result
 
 
 if TYPE_CHECKING:
