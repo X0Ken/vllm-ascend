@@ -1,0 +1,14 @@
+{
+  "enable_dsv41_graph_external_metadata": false,
+  "enable_dsv41_engram_wkv_tp": true,
+  "enable_fused_mc2": 3,
+  "enable_cpu_binding": true,
+  "enable_flashcomm1": false,
+  "enable_moe_range_mask": true,
+  "ascend_compilation_config": {
+    "enable_npugraph_ex": true,
+    "enable_static_kernel": false,
+    "enable_super_kernel": false
+  },
+  "enable_shared_expert_dp": true
+}
