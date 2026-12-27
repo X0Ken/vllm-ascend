@@ -21,6 +21,23 @@ docker build --build-arg BASE_IMAGE=vllm-ascend-qc-dsv41:p16 \
 Select the PGO image for the PGO-only run. The MoE range mask has its own
 `--additional-config '{"enable_moe_range_mask":true}'` switch.
 
+## Current QC image with vLLM 0.36.0
+
+Build the root Dockerfile from this checkout. It pins vLLM 0.36.0 and applies
+patches 01, 02, 05 and 06. The upstream renderer now preserves token IDs and
+the incremental decoder selects a short prompt tail. Patch 06 keeps grounding
+markers in assistant tool arguments consistent with the 1214 encoder.
+
+Run both checks inside the image with a trusted 1214 model mounted at `/model`.
+
+```bash
+python3 tools/qc_dsv41/check_control_spans.py /model
+python3 tools/qc_dsv41/check_prompt_cpu.py /model
+```
+
+The P19 and P20 recipes below use vLLM 0.34.0. Use the original P20 checkout
+(`d97b2fc68`) for the P20 overlay. Patches 03 and 04 belong to these older images.
+
 ## P19 offline build and 1214 prompt checks
 
 P19 applies a vLLM core patch to the local AArch64 P18 image. It keeps

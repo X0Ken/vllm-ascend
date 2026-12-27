@@ -58,10 +58,10 @@ RUN if [ -n "$VLLM_COMMIT" ]; then \
     else \
       git clone --depth 1 -b $VLLM_TAG $VLLM_REPO /vllm-workspace/vllm; \
     fi && \
-    test "$(git -C /vllm-workspace/vllm rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca && \
-    git -C /vllm-workspace/vllm apply /tmp/qc-vllm-patches/*.patch && \
+    test "$(git -C /vllm-workspace/vllm rev-parse HEAD)" = 770a0d5eab903ce8c34f7fd24334cb190dabae94 && \
+    git -C /vllm-workspace/vllm apply /tmp/qc-vllm-patches/0[1256]-*.patch && \
     # Keep the release API version after applying the source patch.
-    export VLLM_VERSION_OVERRIDE=0.34.0 VLLM_RS_BUILD_VERSION=0.34.0 && \
+    export VLLM_VERSION_OVERRIDE=0.36.0 VLLM_RS_BUILD_VERSION=0.36.0 && \
     VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] --extra-index-url ${PYTORCH_INDEX_URL} && \
     # In x86, triton will be installed by vllm. But in Ascend, triton doesn't work correctly. we need to uninstall it.
     python3 -m pip uninstall -y triton && \

@@ -1,6 +1,6 @@
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -82,6 +82,8 @@
+@@ -101,6 +101,8 @@
 
  logger = init_logger(__name__)
 
@@ -8,8 +8,8 @@
 +
 
  class Scheduler(SchedulerInterface):
-     def __init__(
-@@ -1073,9 +1075,9 @@
+     _encoder_cache_epoch: int = 0
+@@ -1177,9 +1179,9 @@
              # Async loads started this step: newer than any block-holder.
              step_started_kv_loads: list[Request] = []
 
@@ -21,7 +21,7 @@
                  holds_blocks = self._holds_kv_blocks(request_to_skip)
                  if holds_blocks and from_queue is not self.kv_holding_waiting:
                      step_started_kv_loads.append(request_to_skip)
-@@ -1117,14 +1119,14 @@
+@@ -1229,20 +1231,20 @@
 
                  ready_to_schedule = self._handle_blocked_waiting_request(request)
                  if not ready_to_schedule:
@@ -38,16 +38,14 @@
                      continue
 
                  # Check that adding the request still respects the max_loras constraint.
-@@ -1137,7 +1139,7 @@
-                     )
-                 ):
+                 if self.lora_config and waiting_lora_blocked(request):
                      # Scheduling would exceed max_loras, skip.
 -                    skip_request(request_queue)
-+                    skip_request(request_queue, "lora_limit")
++                    skip_request(request_queue, "max_loras")
                      continue
 
                  num_external_computed_tokens = 0
-@@ -1186,7 +1188,7 @@
+@@ -1301,7 +1303,7 @@
                              # The request cannot be scheduled because
                              # the KVConnector couldn't determine
                              # the number of matched tokens.
@@ -56,34 +54,38 @@
                              continue
 
                          if self.prefix_replay_tokens and not (
-@@ -1284,7 +1286,7 @@
-                             0, num_computed_tokens - self.prefix_replay_tokens
-                         )
-                     if self._ec_transfer_pending(request, ec_computed_tokens):
+@@ -1409,10 +1411,10 @@
+                         num_new_local_computed_tokens > 0
+                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                     ):
 -                        skip_request(request_queue)
-+                        skip_request(request_queue, "encoder_cache_transfer_pending")
++                        skip_request(request_queue, "kv_hit_deferred")
+                         continue
+                     if self._ec_transfer_pending(request, effective_computed_tokens):
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "ec_transfer_pending")
                          continue
 
                      # Track first scheduled prefill, not post-preemption repeat prefills
-@@ -1308,7 +1310,7 @@
-                     num_computed_tokens = request.num_computed_tokens
+@@ -1437,7 +1439,7 @@
+                     effective_computed_tokens = num_computed_tokens
 
-                     if self._ec_transfer_pending(request, num_computed_tokens):
+                     if self._ec_transfer_pending(request, effective_computed_tokens):
 -                        skip_request(request_queue)
-+                        skip_request(request_queue, "encoder_cache_transfer_pending")
++                        skip_request(request_queue, "ec_transfer_pending")
                          continue
 
                  encoder_inputs_to_schedule = None
-@@ -1456,7 +1458,7 @@
-                     if num_new_tokens == 0:
-                         # The request cannot be scheduled. Requeue it so it does
-                         # not stall the requests behind it.
+@@ -1602,7 +1604,7 @@
+                         ):
+                             self.encoder_cache_manager.free(request)
+                         # Requeue it so it does not stall the requests behind it.
 -                        skip_request(request_queue)
 +                        skip_request(request_queue, "no_schedulable_tokens")
                          continue
 
                  # During async KV load, no forward pass is run yet.
-@@ -1603,10 +1605,12 @@
+@@ -1752,10 +1754,12 @@
                          )
                      self._reserve_parked(request)
                      self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
@@ -97,9 +99,9 @@
                  self.deferred_waiting.discard(request)
                  self.running.append(request)
                  if num_external_computed_tokens > 0:
-@@ -2773,9 +2777,27 @@
-             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-         )
+@@ -3169,9 +3173,27 @@
+         if self.queued_workload_tally is not None:
+             self.queued_workload_tally.refresh(request)
 
 +    def _record_deferred_waiting(self, request: Request, reason: str) -> None:
 +        self.deferred_waiting.add(request)

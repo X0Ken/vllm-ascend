@@ -1,0 +1,34 @@
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -5,6 +5,7 @@
+ import time
+ import weakref
+ from abc import ABC, abstractmethod
++from array import array
+ from collections.abc import Mapping, Sequence
+ from concurrent.futures import Executor, Future, ThreadPoolExecutor
+ from contextlib import ExitStack
+@@ -13,6 +14,7 @@
+ from threading import Lock
+ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
+
++import numpy as np
+ from typing_extensions import TypeVar
+
+ from vllm.exceptions import VLLMValidationError
+@@ -535,8 +537,13 @@
+         if not token_ids:
+             return
+
+-        max_input_id = max(token_ids)
+-        min_input_id = min(token_ids)
++        # TokenBuffer stores native signed ints. Avoid boxing every ID.
++        if isinstance(token_ids, array) and token_ids.typecode == "i":
++            view = np.frombuffer(token_ids, dtype=np.intc)
++            min_input_id, max_input_id = int(view.min()), int(view.max())
++        else:
++            max_input_id = max(token_ids)
++            min_input_id = min(token_ids)
+
+         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
+         # self.model_config.get_vocab_size() is the model’s vocab size.

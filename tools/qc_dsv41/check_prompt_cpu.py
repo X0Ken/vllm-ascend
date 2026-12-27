@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Check the QC vLLM core prompt patch inside a P20-based runtime."""
+"""Check the QC vLLM core prompt patch on vLLM 0.36."""
 
 import sys
 from types import SimpleNamespace
@@ -16,8 +16,10 @@ from vllm.v1.token_buffer import TokenBuffer
 
 def main(model: str) -> None:
     tokenizer = DeepseekV41Tokenizer.from_pretrained(model)
-    assert hasattr(tokenizer, "_qc_skip_ids")
-    renderer = SimpleNamespace(tokenizer=tokenizer, model_config=SimpleNamespace(get_vocab_size=lambda: len(tokenizer)))
+    renderer = SimpleNamespace(
+        tokenizer=tokenizer,
+        model_config=SimpleNamespace(is_multimodal_model=True, get_vocab_size=lambda: len(tokenizer)),
+    )
     limit = max(tokenizer.max_token_id, len(tokenizer) - 1)
     for ids in ([], [0, limit], [1, -1], [limit + 1, 2]):
         for sequence in (ids, TokenBuffer(ids)):
