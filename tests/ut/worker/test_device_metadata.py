@@ -467,7 +467,7 @@ def test_external_capture_replay_and_failed_replay_reset_events(executor_env):
     owner._failed = False
 
     builder = Builder()
-    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    groups = [[SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)]]
     task = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1)
     for_capture = {"for_capture": True, "batch_descriptor": 6}
     owner._tasks = ()
