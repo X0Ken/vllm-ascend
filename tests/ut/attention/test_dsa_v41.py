@@ -639,6 +639,7 @@ def test_indexer_select_projected_fast_sort_equivalence(monkeypatch):
     monkeypatch.setattr(idx_mod, "prepare_indexer_indices", lambda *a, **k: pytest.fail("must use fast sort"))
 
     idx = idx_mod.DeepseekV41Indexer.__new__(idx_mod.DeepseekV41Indexer)
+    idx.shard_qli = False
     idx.index_topk, idx.compress_ratio, idx.packed_cache_ops, idx.mqa_context = 4, 2, None, 2 * sentinel
     out, lens = torch.full((4, 4), -9, dtype=torch.int32), torch.zeros((4, 1), dtype=torch.int32)
     args = (
