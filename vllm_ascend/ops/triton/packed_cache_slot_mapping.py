@@ -324,3 +324,97 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             BLOCK_SIZE=_SLOT_BLOCK_SIZE,
         )
     entries.clear()
+
+
+@triton.jit(do_not_specialize=["n", "requests", "actual"])
+def _decode_cache_slots_kernel(
+    slots_ptr,
+    positions_ptr,
+    starts_ptr,
+    coords_ptr,
+    flat_ptr,
+    n,
+    requests,
+    actual,
+    PAGE_SHIFT: tl.constexpr,
+    C2: tl.constexpr,
+    CHECK_POSITION: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.arange(0, BLOCK)
+    mask = rows < n
+    slots = tl.load(slots_ptr + rows, mask=mask, other=-1)
+    valid = slots >= 0
+    if C2:
+        end = tl.minimum(tl.load(starts_ptr + requests), actual)
+        valid = valid & ((slots & 1) == 1) & (rows < end)
+        if CHECK_POSITION:
+            pos = tl.load(positions_ptr + rows, mask=mask, other=0)
+            valid = valid & ((pos.to(tl.int32) & 1) == 1)
+        slots = slots >> 1
+    flat = tl.where(valid, slots, -1)
+    pages = tl.where(valid, slots >> PAGE_SHIFT, -1)
+    offsets = tl.where(valid, slots & ((1 << PAGE_SHIFT) - 1), -1)
+    pairs = tl.reshape(tl.join(pages, offsets), (2 * BLOCK,))
+    indices = tl.arange(0, 2 * BLOCK)
+    tl.store(coords_ptr + indices, pairs, mask=indices < 2 * n)
+    tl.store(flat_ptr + rows, flat.to(tl.int64), mask=mask)
+
+
+def try_build_decode_cache_slots(
+    slots: torch.Tensor,
+    positions: torch.Tensor | None,
+    starts: torch.Tensor,
+    requests: int,
+    actual: int,
+    page_size: int,
+    ratio: int,
+    coords: torch.Tensor,
+    flat: torch.Tensor,
+) -> bool:
+    """Write both persistent decode views in place. Unsupported layouts leave them untouched."""
+    n = slots.numel()
+    if not (
+        0 < n <= _SLOT_BLOCK_SIZE
+        and slots.shape == (n,)
+        and slots.is_contiguous()
+        and slots.dtype == torch.int32
+        and ratio in (1, 2)
+        and _is_pow2(page_size)
+        and coords.shape == (n, 2)
+        and flat.shape == (n,)
+        and coords.is_contiguous()
+        and flat.is_contiguous()
+    ):
+        return False
+    if ratio == 2:
+        if (
+            starts.ndim != 1
+            or not starts.is_contiguous()
+            or starts.device != slots.device
+            or starts.dtype != torch.int32
+        ):
+            return False
+        if positions is not None and not (
+            positions.shape == (n,)
+            and positions.is_contiguous()
+            and positions.device == slots.device
+            and positions.dtype in (torch.int32, torch.int64)
+        ):
+            return False
+    check_position = ratio == 2 and positions is not None
+    _decode_cache_slots_kernel[(1,)](
+        slots,
+        positions if check_position else slots,
+        starts if ratio == 2 else slots,
+        coords,
+        flat,
+        n,
+        requests,
+        actual,
+        page_size.bit_length() - 1,
+        ratio == 2,
+        check_position,
+        _SLOT_BLOCK_SIZE,
+    )
+    return True
