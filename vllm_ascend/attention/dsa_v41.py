@@ -66,6 +66,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.dsv41_cache_lengths import build_c2_cache_lengths
 from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
     build_packed_cache_slot_mapping,
     try_build_decode_cache_slots,
@@ -1105,6 +1106,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._use_decode_slots = (
             HAS_TRITON and get_current_hardware_profile().device_addressing_mode == DeviceAddressingMode.DUAL_CHIP_CARD
         )
+        self._use_decode_lengths = self._use_decode_slots
         self._uses_triton_slot_mapping = HAS_TRITON and get_current_hardware_profile().supports(
             HardwareCapability.DSV41_TRITON_SLOT_MAPPING
         )
@@ -1528,11 +1530,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if compressed and req.compress_ratio == 2:
             compressed_lengths = self.common_v41_batch_metadata.get("lengths:c2")
             if compressed_lengths is None:
-                torch.div(
-                    req.seq_lens, req.compress_ratio, rounding_mode="floor", out=self._cache_seq_lens[: req.num_reqs]
-                )
-                torch.remainder(req.seq_lens, req.compress_ratio, out=self._cmp_residual[: req.num_reqs])
-                compressed_lengths = (self._cache_seq_lens[: req.num_reqs], self._cmp_residual[: req.num_reqs])
+                lengths = self._cache_seq_lens[: req.num_reqs]
+                residuals = self._cmp_residual[: req.num_reqs]
+                if (
+                    self._use_decode_lengths
+                    and req.num_prefills == 0
+                    and req.num_reqs > 0
+                    and req.seq_lens.device.type == "npu"
+                    and req.seq_lens.shape == lengths.shape == residuals.shape
+                    and all(t.dtype == torch.int32 and t.is_contiguous() for t in (req.seq_lens, lengths, residuals))
+                ):
+                    build_c2_cache_lengths(req.seq_lens, lengths, residuals)
+                else:
+                    torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
+                    torch.remainder(req.seq_lens, req.compress_ratio, out=residuals)
+                compressed_lengths = (lengths, residuals)
                 self.common_v41_batch_metadata["lengths:c2"] = compressed_lengths
             req.cache_seq_lens, req.cmp_residual = compressed_lengths
         # Capture the indexer path even when a dummy C2 decode has no
