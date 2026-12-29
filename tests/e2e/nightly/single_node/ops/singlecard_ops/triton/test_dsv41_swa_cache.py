@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.dsv41_swa_cache import dsv41_rmsnorm_rope_cache
@@ -30,7 +31,7 @@ def _require_fusion_hardware():
         pytest.skip("The DSV4.1 Triton fusion targets A2 standard SWA caches")
 
 
-@pytest.mark.parametrize("tokens", [1, 8, 192, 1023, 1024, 4095, 4096, 4097, 8192])
+@pytest.mark.parametrize("tokens", [1, 8, 47, 48, 192, 1023, 1024, 4095, 4096, 4097, 8192])
 @torch.inference_mode()
 def test_dsv41_rmsnorm_rope_cache_matches_interleaved_baseline(tokens):
     _require_fusion_hardware()
@@ -60,7 +61,9 @@ def test_dsv41_rmsnorm_rope_cache_matches_interleaved_baseline(tokens):
         coordinates[::7, 0] = -1
         coordinates[1::7, 1] = -1
 
-    assert dsv41_rmsnorm_rope_cache(projected, weight, cos, sin, cache, coordinates.npu(), EPS, NOPE_DIM)
+    assert dsv41_rmsnorm_rope_cache(
+        projected, weight, cos, sin, cache, coordinates.npu(), EPS, NOPE_DIM, rowwise=tokens < 48
+    )
     torch.npu.synchronize()
 
     actual = cache.cpu()
@@ -69,6 +72,12 @@ def test_dsv41_rmsnorm_rope_cache_matches_interleaved_baseline(tokens):
         if block >= 0 and offset >= 0:
             expected_cache[block, offset, 0] = expected[token]
     torch.testing.assert_close(actual.float(), expected_cache.float(), atol=0.035, rtol=0.01)
+    if tokens < 48:
+        # A one-ULP change before rotation can alter the greedy decode sequence.
+        native = torch_npu.npu_rms_norm(projected, weight, epsilon=EPS)[0].cpu()
+        valid = (coordinates >= 0).all(dim=1)
+        pages, rows = coordinates[valid].long().unbind(dim=1)
+        assert torch.equal(actual[pages, rows, 0, :NOPE_DIM], native[valid, :NOPE_DIM])
     # Rows outside the sliced physical page must remain untouched as well.
     assert torch.equal(backing[:, block_size:].cpu(), torch.full_like(backing[:, block_size:].cpu(), -7.0))
 
@@ -102,7 +111,7 @@ def test_dsv41_rmsnorm_rope_cache_graph_replay_uses_updated_inputs_and_slots(tok
     slots = torch.full((tokens, 2), -1, dtype=torch.int64, device="npu")
 
     def run():
-        assert dsv41_rmsnorm_rope_cache(projected, weight, cos, sin, cache, slots, EPS, NOPE_DIM)
+        assert dsv41_rmsnorm_rope_cache(projected, weight, cos, sin, cache, slots, EPS, NOPE_DIM, rowwise=tokens < 48)
 
     run()
     torch.npu.synchronize()

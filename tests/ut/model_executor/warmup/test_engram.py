@@ -4,13 +4,15 @@
 from inspect import signature
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.models.deepseek_v41.engram import hash_state
 
 
-def test_engram_warmup_matches_slotless_forward():
+@pytest.mark.parametrize("tokens,grid", [(48, (48, 1)), (49, (2, 2))])
+def test_engram_warmup_matches_slotless_forward(tokens, grid):
     state = hash_state.AscendNgramHashState.__new__(hash_state.AscendNgramHashState)
     torch.nn.Module.__init__(state)
     state.swa_cache_module = torch.nn.Identity()
@@ -22,12 +24,12 @@ def test_engram_warmup_matches_slotless_forward():
     state.primes = torch.empty((2, 3, 8), dtype=torch.int64)
     state.offsets = torch.empty_like(state.primes)
     registry = make_registry(make_mock_vllm_config())
-    token_ids = torch.empty(32, dtype=torch.int32)
-    positions = torch.empty(32, dtype=torch.int64)
-    query = torch.tensor([0, 32], dtype=torch.int32)
+    token_ids = torch.empty(tokens, dtype=torch.int32)
+    positions = torch.empty(tokens, dtype=torch.int64)
+    query = torch.tensor([0, tokens], dtype=torch.int32)
     lookback = torch.empty((1, 3), dtype=torch.int32)
-    valid_count = torch.tensor([32], dtype=torch.int32)
-    mask = torch.empty(32, dtype=torch.bool)
+    valid_count = torch.tensor([tokens], dtype=torch.int32)
+    mask = torch.empty(tokens, dtype=torch.bool)
 
     with registry.activate():
         state.register_hash_warmup(image_token_id=42, image_pad_token_id=43, row_sharded=True, layer_first=True)
@@ -73,11 +75,11 @@ def test_engram_warmup_matches_slotless_forward():
             layer_first=True,
         )
 
-    assert output.shape == (2, 32, 24)
+    assert output.shape == (2, tokens, 24)
     assert index.runtime is not None
     assert hashing.runtime is not None
-    assert index.runtime[0] == (1,)
-    assert hashing.runtime[0] == (1, 2)
+    assert index.runtime[0] == (2,)
+    assert hashing.runtime[0] == grid
     triton_dynamic = {"num_tokens", "num_query_rows"}
 
     def launch_signature(kwargs):

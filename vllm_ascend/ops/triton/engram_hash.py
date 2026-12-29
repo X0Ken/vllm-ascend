@@ -92,10 +92,11 @@ def _hash_ids_kernel(
     WRITE_MASK: tl.constexpr = False,
     BLOCKED_MASK: tl.constexpr = False,
     LAYER_FIRST: tl.constexpr = False,
+    PAIR_LAYERS: tl.constexpr = False,
 ):
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
-    num_layers = tl.num_programs(1)
+    num_layers = 2 if PAIR_LAYERS else tl.num_programs(1)
     valid = token < num_tokens
     if HAS_VALID_COUNT:
         valid_count = tl.load(valid_token_count_ptr)
@@ -105,12 +106,18 @@ def _hash_ids_kernel(
     # The request search lives in _engram_req_index_kernel (see its docstring).
     req = tl.load(req_ids + token, valid, other=0).to(tl.int64)
     chunk_idx = tl.load(query_start_loc + req * query_stride)
-    chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
+    # Singleton indices cannot lower minsi on Triton-Ascend.
+    if PAIR_LAYERS:
+        chunk_idx = tl.where(chunk_idx < num_tokens, chunk_idx, num_tokens - 1).to(tl.int64)
+    else:
+        chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
     chunk_start = tl.load(positions + chunk_idx * position_stride)
     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
     head = tl.arange(0, BLOCK_H)
     blocked = ~token_valid if HAS_VALID_COUNT else tl.full((BLOCK_T,), False, tl.int1)
     rolling = tl.full((BLOCK_T,), 0, tl.int64)
+    if PAIR_LAYERS:
+        rolling_second = tl.full((BLOCK_T,), 0, tl.int64)
     for shift in tl.static_range(MAX_NGRAM):
         lookback = position - shift
         in_batch = lookback >= chunk_start
@@ -130,7 +137,10 @@ def _hash_ids_kernel(
 
         col = chunk_start - 1 - lookback
         in_window = token_valid & ~in_batch & (col >= 0) & (col < lookback_depth)
-        col = tl.minimum(tl.maximum(col, 0), lookback_depth - 1)
+        if PAIR_LAYERS:
+            col = tl.where(in_window, col, 0)
+        else:
+            col = tl.minimum(tl.maximum(col, 0), lookback_depth - 1)
         window_token = tl.load(
             lookback_token_ids + req * lookback_row_stride + col * lookback_col_stride,
             in_window,
@@ -170,18 +180,24 @@ def _hash_ids_kernel(
         value = tl.where(blocked, pad_id, source)
         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
         rolling ^= value * multiplier
+        # One program owns both layers in the small-token grid. Only
+        # the history and blocking decisions are shared between hashes.
+        if PAIR_LAYERS:
+            rolling_second ^= value * tl.load(multipliers + MAX_NGRAM + shift)
         if shift > 0:
             col = (shift - 1) * num_heads + head
-            param_offset = layer * (MAX_NGRAM - 1) * num_heads + col
-            prime = tl.load(primes + param_offset, head < num_heads, other=1)
-            offset = tl.load(offsets + param_offset, head < num_heads, other=0)
-            hashed = rolling[:, None] % prime[None, :] + offset[None, :]
-            if LAYER_FIRST:
-                out_offset = (layer * num_tokens + token.to(tl.int64))[:, None] * ((MAX_NGRAM - 1) * num_heads) + col[
-                    None, :
-                ]
-            else:
-                out_offset = (token.to(tl.int64) * num_layers + layer)[:, None] * ((MAX_NGRAM - 1) * num_heads) + col[
-                    None, :
-                ]
-            tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
+            width = (MAX_NGRAM - 1) * num_heads
+            for idx in tl.static_range(2 if PAIR_LAYERS else 1):
+                current = layer + idx
+                partial = rolling
+                if idx == 1:
+                    partial = rolling_second
+                param_offset = current * width + col
+                prime = tl.load(primes + param_offset, head < num_heads, other=1)
+                offset = tl.load(offsets + param_offset, head < num_heads, other=0)
+                hashed = partial[:, None] % prime[None, :] + offset[None, :]
+                if LAYER_FIRST:
+                    row = current * num_tokens + token.to(tl.int64)
+                else:
+                    row = token.to(tl.int64) * num_layers + current
+                tl.store(output + row[:, None] * width + col[None, :], hashed, valid[:, None] & (head < num_heads))

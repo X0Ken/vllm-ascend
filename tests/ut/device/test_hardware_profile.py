@@ -71,6 +71,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
         HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
+        HardwareCapability.DSV41_SMALL_DECODE,
         HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
         HardwareCapability.DSV41_SWA_CACHE_FUSION,
         HardwareCapability.DSV41_TP_QLI,

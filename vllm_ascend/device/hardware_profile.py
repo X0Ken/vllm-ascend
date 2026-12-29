@@ -65,6 +65,8 @@ class HardwareCapability(Enum):
     BGMV_SGMV_META_REGISTRATION = auto()
     # Lower V4.1 slot mapping to the Triton kernel in the non-packed cache builder.
     DSV41_TRITON_SLOT_MAPPING = auto()
+    # Small decode kernels validated on 910B for up to eight K5 requests.
+    DSV41_SMALL_DECODE = auto()
     # Graph-external metadata for the V4.1 MRV2 target on the packaged A2 stack.
     DSV41_GRAPH_EXTERNAL_METADATA = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
@@ -499,6 +501,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 HardwareCapability.DSV41_TRITON_SLOT_MAPPING,
+                HardwareCapability.DSV41_SMALL_DECODE,
                 HardwareCapability.DSV41_GRAPH_EXTERNAL_METADATA,
                 HardwareCapability.DSV41_SWA_CACHE_FUSION,
                 HardwareCapability.DSV41_TP_QLI,

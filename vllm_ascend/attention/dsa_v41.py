@@ -65,7 +65,11 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
-from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
+from vllm_ascend.ops.triton.dsv41_cache_lengths import build_c2_cache_lengths
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
+    build_packed_cache_slot_mapping,
+    try_build_decode_cache_slots,
+)
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -440,7 +444,7 @@ class AscendDSAV41Impl:
             or metadata.global_metadata is not None
             or getattr(attn, "packed_cache_ops", None) is not None
             or projected_kv.ndim != 2
-            or not 48 <= projected_kv.shape[0] <= 96
+            or not 0 < projected_kv.shape[0] <= 96
             or projected_kv.shape[1] != attn.head_dim
         ):
             return False
@@ -456,7 +460,16 @@ class AscendDSAV41Impl:
 
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
         return dsv41_rmsnorm_rope_cache(
-            projected_kv, weight, cos, sin, cache, metadata.slot_mapping, eps, attn.nope_head_dim
+            # The persistent kernel wins from 48 rows on 910B.
+            projected_kv,
+            weight,
+            cos,
+            sin,
+            cache,
+            metadata.slot_mapping,
+            eps,
+            attn.nope_head_dim,
+            rowwise=projected_kv.shape[0] < 48,
         )
 
     @classmethod
@@ -1455,19 +1468,31 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     and self._uses_triton_slot_mapping
                     and (req.positions is not None or req.compress_ratio != 2 or not compressed)
                 ):
-                    prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
+                    if req.num_prefills or not try_build_decode_cache_slots(
                         active_slots,
-                        req.positions if req.positions is not None else active_slots,
+                        req.positions,
                         common.query_start_loc,
-                        req.num_input_tokens,
                         req.num_actual_reqs,
                         req.num_actual_tokens,
                         req.storage_block_size,
                         req.compress_ratio if compressed else 1,
-                        skip_update=skip_ring,
-                        coordinates_output=prepared_slots,
-                        flat_output=prepared_flat_slots,
-                    )
+                        prepared_slots,
+                        prepared_flat_slots,
+                        skip_ring,
+                    ):
+                        prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
+                            active_slots,
+                            req.positions if req.positions is not None else active_slots,
+                            common.query_start_loc,
+                            req.num_input_tokens,
+                            req.num_actual_reqs,
+                            req.num_actual_tokens,
+                            req.storage_block_size,
+                            req.compress_ratio if compressed else 1,
+                            skip_update=skip_ring,
+                            coordinates_output=prepared_slots,
+                            flat_output=prepared_flat_slots,
+                        )
                 elif self._uses_a5_packed_cache and active_slots.device.type == "npu":
                     assert self._device_backend is not None
                     packed_slot_groups = kwargs.get("packed_slot_groups")
@@ -1544,8 +1569,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 lengths, residual = self._compressed_len_replay_views.get(
                     (self._cache_seq_lens, self._cmp_residual), req.num_reqs
                 )
-                torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
-                torch.remainder(req.seq_lens, req.compress_ratio, out=residual)
+                if (
+                    not req.num_prefills
+                    and 0 < req.num_reqs <= 8
+                    and req.seq_lens.device.type == "npu"
+                    and HAS_TRITON
+                    and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
+                    and req.seq_lens.shape == lengths.shape == residual.shape
+                    and all(x.dtype == torch.int32 and x.is_contiguous() for x in (req.seq_lens, lengths, residual))
+                ):
+                    build_c2_cache_lengths(req.seq_lens, lengths, residual)
+                else:
+                    torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
+                    torch.remainder(req.seq_lens, req.compress_ratio, out=residual)
                 compressed_lengths = (lengths, residual)
                 self.common_v41_batch_metadata["lengths:c2"] = compressed_lengths
             req.cache_seq_lens, req.cmp_residual = compressed_lengths

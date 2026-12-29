@@ -9,6 +9,8 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.dsv41_rope_gather import try_rope_gather
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
@@ -196,22 +198,16 @@ def get_cos_and_sin_dsa(
                     views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
                     views_by_size[num_tokens] = views
 
-                # This is semantically equivalent to the previous
-                # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`
-                # indexing followed by `copy_`; the change only combines the
-                # indexing and the write into the preallocated output buffers.
-                #
-                # gather_idx is built so torch.gather picks the same rows: each
-                # row contains the token index repeated along the rotary dim.
-                # pos_tensor -> reshape(-1, 1, 1, 1) gives each token its own
-                # row; expand() broadcasts that row across the rotary dim to
-                # match full_rope_* (which is [max_pos, 1, 1, rotary_dim]),
-                # so torch.gather(..., dim=0) selects row pos_tensor[i].
-                gather_idx = (
-                    pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
-                )
-                torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
-                torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
+                if not (
+                    pos_tensor.device.type == "npu"
+                    and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
+                    and try_rope_gather(pos_tensor, full_rope_cos, full_rope_sin, *views)
+                ):
+                    gather_idx = (
+                        pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
+                    )
+                    torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
+                    torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
                 batch_result[config_key][group_name] = views
             else:
                 curr_cos = full_rope_cos[pos_tensor]

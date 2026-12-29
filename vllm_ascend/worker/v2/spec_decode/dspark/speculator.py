@@ -25,6 +25,7 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vll
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -34,10 +35,12 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.ops.triton.dspark_nan_to_neginf import dspark_nan_to_neginf
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -64,6 +67,32 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # the group-agreed capacity and trim the logits back (no _sample_sequential
     # override, upstream sampling logic untouched).
     _lmhead_tp_sample_draft_supported = True
+
+    def _sample_logits(
+        self,
+        logits: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        step: int,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Only replicated greedy logits can bypass upstream bias and vocabulary handling.
+        if (
+            self.draft_logits is None
+            and bias is None
+            and logits.ndim == 2
+            and 0 < logits.shape[0] <= 8
+            and logits.shape[1] == 129280
+            and logits.dtype == torch.bfloat16
+            and logits.is_contiguous()
+            and logits.device.type == "npu"
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+            and HAS_TRITON
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
+        ):
+            self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+            return self.model.map_draft_to_target(dspark_nan_to_neginf(logits).argmax(dim=-1))
+        return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
