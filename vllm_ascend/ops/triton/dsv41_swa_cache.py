@@ -10,10 +10,57 @@ physical SWA cache coordinate. No intermediate KV tensor is materialized.
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import (
+    extract_slice,
+    get_vectorcore_num,
+    init_device_properties_triton,
+    insert_slice,
+)
 
 HEAD_DIM = 512
 ROPE_DIM = 64
+
+
+@triton.jit
+def _dsv41_rmsnorm_rope_cache_row_kernel(
+    projected_kv,
+    norm_weight,
+    cos,
+    sin,
+    cache,
+    slot_mapping,
+    KV_TOKEN_STRIDE: tl.constexpr,
+    COS_TOKEN_STRIDE: tl.constexpr,
+    SIN_TOKEN_STRIDE: tl.constexpr,
+    SLOT_TOKEN_STRIDE: tl.constexpr,
+    CACHE_BLOCK_STRIDE: tl.constexpr,
+    CACHE_TOKEN_STRIDE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    slot = slot_mapping + token * SLOT_TOKEN_STRIDE
+    block = tl.load(slot).to(tl.int64)
+    offset = tl.load(slot + 1).to(tl.int64)
+    if (block >= 0) & (offset >= 0):
+        nope_dim: tl.constexpr = HEAD_DIM - ROPE_DIM
+        dims = tl.arange(0, HEAD_DIM)
+        rotary_dims = tl.arange(0, ROPE_DIM)
+        weight = tl.load(norm_weight + dims).to(tl.float32)
+        # Preserve the rounding boundary between RMSNorm and partial RoPE.
+        value = tl.load(projected_kv + token * KV_TOKEN_STRIDE + dims).to(tl.float32)
+        inverse_rms = tl.rsqrt(tl.sum(value * value, axis=0) / HEAD_DIM + EPS)
+        normalized = (value * inverse_rms * weight).to(tl.bfloat16)
+        rotary = extract_slice(normalized, (nope_dim,), (ROPE_DIM,), (1,)).to(tl.float32)
+        cos_value = tl.load(cos + token * COS_TOKEN_STRIDE + rotary_dims).to(tl.float32)
+        sin_value = tl.load(sin + token * SIN_TOKEN_STRIDE + rotary_dims).to(tl.float32)
+        partner = tl.gather(rotary, rotary_dims ^ 1, 0)
+        rotated = rotary * cos_value + partner * sin_value * tl.where(rotary_dims % 2 == 0, -1.0, 1.0)
+
+        result = insert_slice(normalized, rotated.to(tl.bfloat16), (nope_dim,), (ROPE_DIM,), (1,))
+        target = cache + block * CACHE_BLOCK_STRIDE + offset * CACHE_TOKEN_STRIDE
+        tl.store(target + dims, result)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -69,9 +116,12 @@ def dsv41_rmsnorm_rope_cache(
     slot_mapping: torch.Tensor,
     eps: float,
     nope_dim: int,
+    *,
+    rowwise: bool = False,
 ) -> bool:
     """Write normalized and rotated KV in place, or return False for unsupported inputs.
 
+    Set rowwise for A3 small decode batches to launch one program per row.
     Fusion supports 448 NoPE and 64 RoPE dimensions. The physical
     ``[block, offset]`` coordinates must be in bounds and unique when valid.
     A negative coordinate masks the entire store. The cache uses its actual
@@ -122,7 +172,26 @@ def dsv41_rmsnorm_rope_cache(
     ):
         return False
 
-    if num_tokens:
+    if rowwise and num_tokens:
+        _dsv41_rmsnorm_rope_cache_row_kernel[(num_tokens,)](
+            projected_kv,
+            norm_weight,
+            cos,
+            sin,
+            cache.squeeze(-2),
+            slot_mapping,
+            projected_kv.stride(0),
+            cos.stride(0),
+            sin.stride(0),
+            slot_mapping.stride(0),
+            cache.stride(0),
+            cache.stride(1),
+            HEAD_DIM,
+            ROPE_DIM,
+            eps,
+            enable_fp_fusion=False,
+        )
+    elif num_tokens:
         init_device_properties_triton()
         programs = min(num_tokens, get_vectorcore_num())
         _dsv41_rmsnorm_rope_cache_persistent_kernel[(programs,)](

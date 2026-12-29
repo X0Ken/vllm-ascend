@@ -50,7 +50,9 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAddressingMode, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.ced import (
@@ -446,18 +448,24 @@ class AscendDSAV41Impl:
         )
 
     def _try_write_fused_swa_cache(self, attn, metadata, projected_kv, cos, sin) -> bool:
-        # Restrict fusion to the A2 decode range with measured graph improvements.
         # Replicated PCP must gather through the baseline cache writer.
         if (
             not HAS_TRITON
-            or not get_current_hardware_profile().supports(HardwareCapability.DSV41_SWA_CACHE_FUSION)
             or metadata.num_prefills
             or metadata.num_decodes != metadata.num_reqs
             or metadata.global_metadata is not None
             or getattr(attn, "packed_cache_ops", None) is not None
             or projected_kv.ndim != 2
-            or not 48 <= projected_kv.shape[0] <= 96
             or projected_kv.shape[1] != attn.head_dim
+        ):
+            return False
+        rows = projected_kv.shape[0]
+        rowwise = get_ascend_device_type() == AscendDeviceType.A3
+        if rowwise:
+            if not 0 < rows <= 48:
+                return False
+        elif not (
+            48 <= rows <= 96 and get_current_hardware_profile().supports(HardwareCapability.DSV41_SWA_CACHE_FUSION)
         ):
             return False
         norm = attn.kv_norm
@@ -472,7 +480,7 @@ class AscendDSAV41Impl:
 
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
         return dsv41_rmsnorm_rope_cache(
-            projected_kv, weight, cos, sin, cache, metadata.slot_mapping, eps, attn.nope_head_dim
+            projected_kv, weight, cos, sin, cache, metadata.slot_mapping, eps, attn.nope_head_dim, rowwise=rowwise
         )
 
     @classmethod
