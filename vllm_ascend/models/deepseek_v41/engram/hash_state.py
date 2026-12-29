@@ -34,6 +34,7 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
 
 _HASH_BLOCK_TOKENS = 32
+_PAIR_TOKEN_LIMIT = 48
 
 
 class _EngramJitKernel(AscendTritonJitKernel[tuple[tuple[str, Any], ...]]):
@@ -174,6 +175,7 @@ class AscendNgramHashState(NgramHashState):
         req_ids = input_ids.new_empty(num_tokens, dtype=torch.int32)
         grid = triton.cdiv(num_tokens, _HASH_BLOCK_TOKENS)
         _REQUEST_INDEX(_request_index_args(query_start_loc, req_ids, num_tokens), (grid,))
+        pair_layers = cache is None and num_layers == 2 and num_tokens <= _PAIR_TOKEN_LIMIT
         _HASH_IDS(
             self._hash_launch_args(
                 input_ids,
@@ -192,8 +194,9 @@ class AscendNgramHashState(NgramHashState):
                 mask_out=mask_out,
                 blocked_mask=blocked_mask,
                 layer_first=layer_first,
+                pair_layers=pair_layers,
             ),
-            (grid, num_layers),
+            (num_tokens, 1) if pair_layers else (grid, num_layers),
         )
         return output
 
@@ -233,6 +236,8 @@ class AscendNgramHashState(NgramHashState):
                         layer_first=layer_first,
                     )
                 )
+        if self.multipliers.shape[0] == 2:
+            cases += [dict(case, BLOCK_T=1, PAIR_LAYERS=True) for case in cases]
         _HASH_IDS.register_warmup(tuple(cases))
 
     def _hash_launch_args(
@@ -254,6 +259,7 @@ class AscendNgramHashState(NgramHashState):
         mask_out=None,
         blocked_mask=False,
         layer_first=False,
+        pair_layers=False,
     ):
         num_heads = self.primes.shape[-1]
         # Compile-only inputs need pointer dtypes, while forward uses the
@@ -288,7 +294,8 @@ class AscendNgramHashState(NgramHashState):
             cache_block_size=self.block_size,
             MAX_NGRAM=self.multipliers.shape[-1],
             num_heads=num_heads,
-            BLOCK_T=_HASH_BLOCK_TOKENS,
+            BLOCK_T=1 if pair_layers else _HASH_BLOCK_TOKENS,
+            PAIR_LAYERS=pair_layers,
             BLOCK_H=triton.next_power_of_2(num_heads),
             dead_id=DEAD_ID,
             lookback_depth=lookback_token_ids.shape[1],

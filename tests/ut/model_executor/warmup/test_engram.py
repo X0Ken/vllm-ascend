@@ -77,7 +77,7 @@ def test_engram_warmup_matches_slotless_forward():
     assert index.runtime is not None
     assert hashing.runtime is not None
     assert index.runtime[0] == (1,)
-    assert hashing.runtime[0] == (1, 2)
+    assert hashing.runtime[0] == (32, 1)
     triton_dynamic = {"num_tokens", "num_query_rows"}
 
     def launch_signature(kwargs):
