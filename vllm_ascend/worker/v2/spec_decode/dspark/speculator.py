@@ -38,7 +38,15 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
+from vllm_ascend.ops.triton.dspark_nan_to_neginf import dspark_nan_to_neginf
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    embedding_tp_enable,
+    get_ascend_device_type,
+    lmhead_tp_enable,
+    lmhead_tp_max_num_logits,
+    vllm_version_is,
+)
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -68,6 +76,30 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # the group-agreed capacity and trim the logits back (no _sample_sequential
     # override, upstream sampling logic untouched).
     _lmhead_tp_sample_draft_supported = True
+
+    def _sample_logits(
+        self,
+        logits: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        step: int,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (
+            self.draft_logits is None
+            and bias is None
+            and logits.ndim == 2
+            and 0 < logits.shape[0] <= 8
+            and logits.shape[1] == 129280
+            and logits.dtype == torch.bfloat16
+            and logits.is_contiguous()
+            and logits.device.type == "npu"
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+            return self.model.map_draft_to_target(dspark_nan_to_neginf(logits).argmax(dim=-1))
+        return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
