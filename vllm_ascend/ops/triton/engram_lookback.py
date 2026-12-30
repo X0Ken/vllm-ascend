@@ -185,14 +185,15 @@ def _prepare_batch_pages(
     capacity,
     slot_stride,
     start_count,
+    NUM_GROUPS: tl.constexpr,
 ):
     # One program per (request, cache group). The last column publishes
     # request inputs. Each group has a separate program for the padding tail.
     task = tl.program_id(0)
-    row = task // 26
-    group = task % 26
+    row = task // (NUM_GROUPS + 1)
+    group = task % (NUM_GROUPS + 1)
     if row == batch_size:
-        if group < 25:
+        if group < NUM_GROUPS:
             for offset in tl.range(batch_size * 6, slot_stride, 512):
                 tail = offset + tl.arange(0, 512)
                 tl.store(slots + group * slot_stride + tail, -1, tail < slot_stride)
@@ -205,7 +206,7 @@ def _prepare_batch_pages(
         state = tl.load(mapping + row)
         base = tl.load(done + state).to(tl.int32)
         lane = tl.arange(0, 8)
-        if group == 25:
+        if group == NUM_GROUPS:
             proposed = tl.load(draft + state * 5 + tl.maximum(lane - 1, 0), lane < 6, other=0)
             token = row * 6 + lane
             tl.store(ids + token, tl.where(lane == 0, tl.load(sampled + state), proposed), lane < 6)
@@ -240,7 +241,8 @@ def _prepare_batch_pages(
 def prepare_batch_pages(states, batch, starts, lookback, tables):
     """Refresh verification inputs, history, page rows and slots for a fixed request mapping."""
     size = batch.num_reqs
-    _prepare_batch_pages[((size + 1) * 26,)](
+    groups = tables.slot_mappings.shape[0]
+    _prepare_batch_pages[((size + 1) * (groups + 1),)](
         batch.idx_mapping,
         states.num_computed_tokens.gpu,
         states.all_token_ids.gpu,
@@ -265,5 +267,6 @@ def prepare_batch_pages(states, batch, starts, lookback, tables):
         lookback.shape[0],
         tables.slot_mappings.shape[1],
         starts.numel(),
+        groups,
     )
     return tuple(table[:size] for table in tables.input_block_tables), tables._get_slot_mapping_view(size * 6)

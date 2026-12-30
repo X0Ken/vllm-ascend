@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.compilation import breakable_cudagraph
@@ -14,6 +15,7 @@ from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device import device_config
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
@@ -922,3 +924,41 @@ def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtim
     assert result["engram_pending"] is binding["engram_pending"]
     assert result["engram_mask_ready_event"] is binding["engram_mask_ready_event"]
     assert model.prepare_engram.call_args.kwargs["ready_events"] is binding["engram_pending"]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("requests", [object()]),
+        ("loading_req_ids", {"loading"}),
+        ("preempted_req_ids", {"preempted"}),
+        ("cancelled_load_req_ids", {"cancelled"}),
+        ("scheduler_gva_read_lease", object()),
+        ("snapshot_batch_id", "snapshot"),
+    ],
+)
+def test_decode_store_requires_idle_step(field, value):
+    metadata = AscendConnectorMetadata(set())
+    idle = state_mod.EngramModelState._store_is_idle
+    assert not idle(None)
+    assert not idle(SimpleNamespace(requests=[]))
+    assert idle(metadata)
+    setattr(metadata, field, value)
+    assert not idle(metadata)
+
+
+def test_decode_page_limit_uses_active_rows_in_long_context_server():
+    state = SimpleNamespace(max_model_len=1048576, max_num_reqs=32)
+    supports = state_mod.EngramModelState._supports_batch_pages
+    tables = SimpleNamespace(
+        num_kv_cache_groups=25,
+        slot_mappings=torch.empty(25, 8192),
+        num_blocks=SimpleNamespace(gpu=torch.empty(25, 32)),
+        sliding_window_reach=torch.empty(25),
+        cp_size=1,
+    )
+    states = SimpleNamespace(num_computed_tokens_np=np.array([200000, 131066, 102400]))
+    req = SimpleNamespace(idx_mapping_np=np.array([2, 1]))
+    assert supports(state, tables, states, req)
+    states.num_computed_tokens_np[1] += 1
+    assert not supports(state, tables, states, req)

@@ -111,12 +111,21 @@ class EngramModelState(AscendModelState):
         self._decode_layout = None
         self._plan_tables = None
         self._prepared_metadata = None
+        transfer = vllm_config.kv_transfer_config
+        self._store_decode = (
+            transfer is not None
+            and transfer.kv_connector == "AscendStoreConnector"
+            and transfer.kv_role == "kv_both"
+            and not transfer.get_from_extra_config("use_layerwise", False)
+            and not transfer.get_from_extra_config("save_decode_cache", False)
+        )
+        self._store_idle = False
         self._uniform_decode = (
             HAS_TRITON
             and vllm_config.speculative_config is not None
             and vllm_config.speculative_config.method == "dspark"
             and vllm_config.speculative_config.num_speculative_tokens == 5
-            and vllm_config.kv_transfer_config is None
+            and (transfer is None or self._store_decode)
             and vllm_config.parallel_config.data_parallel_size == 1
             and vllm_config.parallel_config.pipeline_parallel_size == 1
             # Bounded replay only compacts prefills. Leave single-request
@@ -124,7 +133,7 @@ class EngramModelState(AscendModelState):
             and (self.max_num_reqs > 1 or not vllm_config.cache_config.swa_bounded_replay)
             and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
         )
-        self._decode_supported = self.max_num_reqs == 1 and self._uniform_decode
+        self._decode_supported = self.max_num_reqs == 1 and self._uniform_decode and transfer is None
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
@@ -159,6 +168,7 @@ class EngramModelState(AscendModelState):
         try:
             if self.decoder_replay_state is not None:
                 self.decoder_replay_state.wait_for_metadata()
+            self._store_idle = False
             self._engram_inputs = None
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
@@ -240,27 +250,47 @@ class EngramModelState(AscendModelState):
             self._plan_tables = layout.tables
             logger.info("Warmed single-launch verification metadata with %d native plans", len(self._plan_tables))
 
-    def _supports_batch_pages(self, tables):
+    @staticmethod
+    def _store_is_idle(metadata) -> bool:
+        # Import lazily to avoid initializing the KV pool for local inference.
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
+
+        return isinstance(metadata, AscendConnectorMetadata) and not (
+            metadata.requests
+            or metadata.loading_req_ids
+            or metadata.preempted_req_ids
+            or metadata.cancelled_load_req_ids
+            or metadata.scheduler_gva_read_lease is not None
+            or metadata.snapshot_batch_id is not None
+        )
+
+    def _supports_batch_pages(self, tables, states, req):
+        groups = tables.num_kv_cache_groups
         return (
             hasattr(tables, "sliding_window_reach")
-            and tables.num_kv_cache_groups == 25
-            and tables.slot_mappings.shape[0] == 25
+            and groups in (13, 25)
+            and tables.slot_mappings.shape[0] == groups
             and tables.slot_mappings.is_contiguous()
-            and tables.num_blocks.gpu.shape == (25, self.max_num_reqs)
+            and tables.num_blocks.gpu.shape == (groups, self.max_num_reqs)
             and tables.num_blocks.gpu.is_contiguous()
             and tables.cp_size == 1
-            and self.max_model_len <= 131072
+            # Page copies iterate over assigned blocks, independent of table capacity.
+            and (
+                self.max_model_len <= 131072 or np.all(states.num_computed_tokens_np[req.idx_mapping_np] + 6 <= 131072)
+            )
         )
 
     def prepare_decode_inputs(self, runner, scheduler, req, desc, num_loras):
         """Reuse immutable mappings only for stable, unpadded verification batches."""
         self._prepared_row = None
+        self._store_idle = self._store_decode and self._store_is_idle(scheduler.kv_connector_metadata)
         states = runner.req_states
         size = len(req.req_ids)
         capacity = self.max_num_reqs
         tables = runner.block_tables
         if (
             not self._uniform_decode
+            or (self._store_decode and (not self._store_idle or capacity == 1))
             or req.has_prefill
             or not 1 <= size <= 16
             or not size <= capacity <= 32
@@ -290,7 +320,7 @@ class EngramModelState(AscendModelState):
             or not states.last_sampled_tokens.is_contiguous()
             or states.all_token_ids.gpu.stride(-1) != 1
             or runner.input_buffers.query_start_loc.numel() not in (capacity + 1, capacity + 2)
-            or (capacity > 1 and not self._supports_batch_pages(tables))
+            or (capacity > 1 and not self._supports_batch_pages(tables, states, req))
         ):
             self._decode_template = None
             return None
@@ -331,7 +361,9 @@ class EngramModelState(AscendModelState):
             batch.prepared_cache_inputs = prepare_batch_pages(
                 states, batch, runner.input_buffers.query_start_loc, self.lookback_token_ids, tables
             )
-            logger.info_once("Fused verification inputs and 25 cache groups for %d requests", size)
+            logger.info_once(
+                "Fused verification inputs and %d cache groups for %d requests", tables.num_kv_cache_groups, size
+            )
         elif (
             hasattr(tables, "sliding_window_reach")
             and tables.num_kv_cache_groups == 25
@@ -466,6 +498,7 @@ class EngramModelState(AscendModelState):
             not for_capture
             and ubatch_idx == 0
             and getattr(self, "_uniform_decode", False)
+            and (not self._store_decode or self._store_idle)
             and not input_batch.is_dummy
             and not input_batch.has_prefill
             and self.pcp_manager is None
@@ -480,7 +513,7 @@ class EngramModelState(AscendModelState):
             and self.decoder_replay is None
             and getattr(self, "_offload_req_ids", None) is None
             and getattr(self.kvpp_runtime, "scheduler", None) is None
-            and len(block_tables) == 25
+            and len(block_tables) in (13, 25)
             and isinstance(slot_mappings, torch.Tensor)
             and not torch.npu.is_current_stream_capturing()
         ):

@@ -127,7 +127,8 @@ def test_prepare_decode_pages(monkeypatch):
 
 @pytest.mark.parametrize("size", [1, 8, 16])
 @pytest.mark.parametrize("capacity", [16, 32])
-def test_prepare_batch_pages(size, capacity):
+@pytest.mark.parametrize("groups", [13, 25])
+def test_prepare_batch_pages(size, capacity, groups):
     """Cross page boundaries with nonidentity request IDs and mixed window sizes."""
 
     def device(data, dtype=torch.int32):
@@ -152,15 +153,15 @@ def test_prepare_batch_pages(size, capacity):
         seq_lens=device(torch.zeros(size)),
         is_padding=device(torch.ones(size * 6), torch.bool),
     )
-    sizes = [128, 32, 32] + [128] * 22
-    strides = [106496 // span for span in sizes]
+    sizes = [128, 32] + [128] * 11 if groups == 13 else [128, 32, 32] + [128] * 22
+    strides = [(1048576 if groups == 13 else 106496) // span for span in sizes]
     pages = [
         torch.arange(capacity * stride).view(capacity, stride) + group * 60000 for group, stride in enumerate(strides)
     ]
     source = [device(page) for page in pages]
     dest = [torch.full_like(page, -1) for page in source]
     counts = [(lengths + 5) // span + 1 for span in sizes]
-    slots = device(torch.zeros(25, 8192), torch.int64)
+    slots = device(torch.zeros(groups, 8192), torch.int64)
     tables = SimpleNamespace(
         num_blocks=SimpleNamespace(gpu=device(torch.stack(counts))),
         block_table_ptrs=device([p.data_ptr() for p in source], torch.int64),
@@ -168,8 +169,8 @@ def test_prepare_batch_pages(size, capacity):
         input_block_table_ptrs=device([p.data_ptr() for p in dest], torch.int64),
         block_table_strides=device(strides, torch.int64),
         block_sizes_tensor=device(sizes),
-        sliding_window_reach=device([128] + [0] * 24),
-        slot_mapping_enabled=device([True] * 24 + [False], torch.bool),
+        sliding_window_reach=device([128] + [0] * (groups - 1)),
+        slot_mapping_enabled=device([True] * (groups - 1) + [False], torch.bool),
         slot_mappings=slots,
         _get_slot_mapping_view=lambda n: slots[:, :n],
     )
@@ -185,7 +186,7 @@ def test_prepare_batch_pages(size, capacity):
     assert (slots[:, size * 6 :].cpu() == -1).all()
     for group, span in enumerate(sizes):
         expected = pages[group][order[:, None], positions // span] * span + positions % span
-        if group == 24:
+        if group == groups - 1:
             expected.fill_(-1)
         assert live[group].tolist() == expected.flatten().tolist()
         rows = pages[group][order]
