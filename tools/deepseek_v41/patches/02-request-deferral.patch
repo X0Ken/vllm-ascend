@@ -95,7 +95,7 @@
 
                  request = request_queue.pop_request()
 +                if request in self.deferred_waiting:
-+                    request._qc_deferred_log_state = None
++                    request._request_deferral_log_state = None
                  self.deferred_waiting.discard(request)
                  self.running.append(request)
                  if num_external_computed_tokens > 0:
@@ -106,10 +106,10 @@
 +    def _record_deferred_waiting(self, request: Request, reason: str) -> None:
 +        self.deferred_waiting.add(request)
 +        now = time.monotonic()
-+        previous = getattr(request, "_qc_deferred_log_state", None)
++        previous = getattr(request, "_request_deferral_log_state", None)
 +        if previous is not None and now - previous < REQUEST_DEFERRAL_LOG_INTERVAL_S:
 +            return
-+        request._qc_deferred_log_state = now
++        request._request_deferral_log_state = now
 +        logger.info(
 +            "Request deferred: request_id=%s reason=%s status=%s "
 +            "prompt_tokens=%d computed_tokens=%d multimodal_inputs=%d",

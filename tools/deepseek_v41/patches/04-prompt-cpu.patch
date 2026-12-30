@@ -4,7 +4,7 @@
      added_vocab = tokenizer.get_added_vocab()
 
      class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
-+        _qc_skip_ids = frozenset(added_vocab.values())
++        _prompt_skip_ids = frozenset(added_vocab.values())
 +
          def apply_chat_template(
              self,
@@ -33,7 +33,7 @@
 
 -        max_input_id = max(token_ids)
 -        min_input_id = min(token_ids)
-+        # P20 TokenBuffer stores native signed ints. Avoid boxing every ID.
++        # TokenBuffer stores native signed ints. Avoid boxing every ID.
 +        if isinstance(token_ids, array) and token_ids.typecode == "i":
 +            view = np.frombuffer(token_ids, dtype=np.intc)
 +            min_input_id, max_input_id = int(view.min()), int(view.max())
@@ -50,9 +50,9 @@
          # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
          # are honored regardless of import order.
 +        prompt = request.prompt_token_ids
-+        # QC V4.1 uses a byte-level decoder. Keep enough trailing context
++        # V4.1 uses a byte-level decoder. Keep enough trailing context
 +        # for UTF-8 boundaries and retain full context for other decoders.
-+        skip_ids = getattr(tokenizer, "_qc_skip_ids", None)
++        skip_ids = getattr(tokenizer, "_prompt_skip_ids", None)
 +        if (
 +            prompt is not None
 +            and len(prompt) > 32

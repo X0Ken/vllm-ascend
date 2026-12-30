@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-ARG BASE_IMAGE=vllm-ascend-qc-dsv41:p16
+ARG BASE_IMAGE=vllm-ascend-deepseek-v41:base
 FROM ${BASE_IMAGE}
 
 RUN python3 -c 'import sys; assert sys.version_info[:3] == (3, 12, 13); assert sys.base_prefix == "/usr/local/python3.12.13"'

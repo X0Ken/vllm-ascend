@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare P19 against a trusted local DeepSeek-V4.1-Flash-1214 release."""
+"""Compare control spans against a trusted local DeepSeek-V4.1-Flash-1214 release."""
 
 import copy
 import sys

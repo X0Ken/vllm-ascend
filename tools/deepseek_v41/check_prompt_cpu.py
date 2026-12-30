@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Check the QC vLLM core prompt patch on vLLM 0.36."""
+"""Check the vLLM core prompt patch on vLLM 0.36."""
 
 import sys
 from types import SimpleNamespace
