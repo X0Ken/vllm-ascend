@@ -1176,3 +1176,22 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
         assert set(sampled_cpu.tolist()).issubset(support), (
             f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+def test_single_draft_bias_and_cache(dtype, temperature):
+    logits = torch.randn((1, 129280), dtype=dtype, device=DEVICE)
+    bias = torch.randn_like(logits)
+    original = logits.clone()
+    expected = (logits.float() + bias.float()).to(dtype)
+    cache = torch.full((1, 5, logits.shape[-1]), float("nan"), device=DEVICE, dtype=torch.float32)
+    seed, pos = _seed_and_pos(1, 1)
+    args = (torch.zeros(1, dtype=torch.int32, device=DEVICE), torch.tensor([temperature], device=DEVICE), seed, pos)
+    col = torch.tensor([3], dtype=torch.int32, device=DEVICE)
+    ref = categorical_sample(expected, *args, True, True, cache.clone(), col)
+    result = categorical_sample(logits, *args, True, True, cache, col, bias=bias)
+    assert torch.equal(result, ref)
+    assert torch.equal(logits, original)
+    assert torch.equal(cache[0, 3], expected[0].float())
+    assert torch.isnan(cache[:, [0, 1, 2, 4]]).all()

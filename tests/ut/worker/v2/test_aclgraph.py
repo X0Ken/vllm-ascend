@@ -598,3 +598,20 @@ def test_full_replay_requires_cached_metadata_only_for_host_tasks(has_tasks, has
             assert manager.run_fullgraph(desc) == "plain"
             parent.assert_called_once_with(desc)
             update.assert_not_called()
+
+
+@pytest.mark.parametrize("length,expected", [(0, 0), (512, 512), (513, 1025), (1025, 1025), (1026, 0)])
+def test_decode_graph_respects_length_bound(monkeypatch, length, expected):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.model_runner = SimpleNamespace(model_state=SimpleNamespace(attn_metadata={}, decode_length_bound=length))
+    manager.update_stream = object()
+    manager.recovery_replayed_graphs = None
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=6, num_reqs=1)
+    original = {desc: SimpleNamespace(tasks=[], bound=0)}
+    manager.graphs = original
+    manager._bounded_graphs = {bound: {desc: SimpleNamespace(tasks=[], bound=bound)} for bound in (512, 1025)}
+    monkeypatch.setattr(
+        cudagraph_utils.ModelCudaGraphManager, "run_fullgraph", lambda self, desc: self.graphs[desc].bound
+    )
+    assert manager.run_fullgraph(desc) == expected
+    assert manager.graphs is original

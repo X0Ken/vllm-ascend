@@ -69,6 +69,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.deepseek_v41.common.engram import EngramLayout
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -96,6 +97,14 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41.decode_moe import (
+    can_run_decode_moe,
+    decode_experts,
+    prepare_decode_moe,
+    prepare_tp_window,
+    release_tp_window,
+)
+from vllm_ascend.models.deepseek_v41.input_projections import prepare_decode_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
@@ -106,6 +115,7 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+from vllm_ascend.ops.triton.mhc_collapse import collapse_decode_streams
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
@@ -674,6 +684,7 @@ class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
     def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+        self.decode_selected_keys: tuple | None = None
         self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
@@ -690,6 +701,7 @@ class DeepseekV41SharedAttentionState:
         self.flashmla_prefill_epoch = object()
 
     def reset(self):
+        self.decode_selected_keys = None
         self.flashmla_prefill_last_group = None
         self.flashmla_prefill_plans.clear()
         self.flashmla_prefill_positions.clear()
@@ -1106,8 +1118,14 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
-    def forward(self, positions, hidden_states, llama_4_scaling=None, *, packed_qkv=None):
+    def forward(self, positions, hidden_states, llama_4_scaling=None, *, packed_qkv=None, defer_reduction=False):
         shard_size = getattr(self, "output_token_shard_size", 1)
+        if defer_reduction:
+            # Full decode capture retains Wo-A's result until the gate consumes
+            # it. Returning it directly avoids a device copy in every layer.
+            activation, scale = packed_qkv if packed_qkv is not None else (None, None)
+            assert scale is None
+            return self.v41_impl.forward(self, positions, hidden_states, projected_qkv=activation, defer_reduction=True)
         if shard_size > 1:
             num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
             output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
@@ -1136,7 +1154,7 @@ class DecoderMHCState:
     """The previous local layer may prepare this layer's normalized attention input and mixes."""
 
     attention_inputs: tuple[torch.Tensor, MHCMixes] | None = None
-    attention_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
+    attention_qkv: tuple[torch.Tensor, torch.Tensor | None] | None = None
     image_token_mask: torch.Tensor | None = None
 
 
@@ -1276,6 +1294,20 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     @staticmethod
     def hc_collapse(x, pre_mix):
+        if (
+            HAS_TRITON
+            and x.device.type == "npu"
+            and x.shape[0] in (5, 6)
+            and x.shape[1:] == (4, 5120)
+            and x.dtype == torch.bfloat16
+            and pre_mix.dtype == torch.float32
+            and pre_mix.shape == (x.shape[0], 4)
+            and x.device == pre_mix.device
+            and x.is_contiguous()
+            and pre_mix.is_contiguous()
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
+        ):
+            return collapse_decode_streams(x, pre_mix)
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
@@ -1360,6 +1392,13 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
+        if hasattr(self, "decode_mhc_qkv") and can_run_decode_moe(self, x):
+            inputs = [x, residual, *ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm.weight]
+            residual, normalized, post, comb, pre, _, _, projected = torch.ops._C_ascend.mhc_project(
+                inputs, self.decode_mhc_qkv, self.self_attn.decode_qkv_scale
+            )
+            mhc_state.attention_qkv = (projected, None)
+            return residual, (normalized, MHCMixes(pre=pre, post=post, comb=comb))
         # Engram must update the materialized residual before attention.
         if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
             return None
@@ -1422,14 +1461,64 @@ class DeepseekV41DecoderLayer(nn.Module):
             packed_qkv, mhc_state.attention_qkv = mhc_state.attention_qkv, None
         if self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        if packed_qkv is None:
+        # With TP8, let mHC consume the local Wo-B contribution directly.
+        defer_reduction = getattr(self, "decode_reduce_output", False) and can_run_decode_moe(self, x)
+        if defer_reduction:
+            x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv, defer_reduction=True)
+        elif packed_qkv is None:
             x = self.self_attn(positions, x, llama_4_scaling)
         else:
             x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
         image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None
-        residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
+        if defer_reduction or can_run_decode_moe(self, x):
+            inputs = [
+                x,
+                hidden_states,
+                *attn_mixes,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.post_attention_layernorm.weight,
+            ]
+            if defer_reduction:
+                inputs.append(self.self_attn.wo_b.decode_output_b)
+            residual, normalized, post, comb, pre, gate = torch.ops._C_ascend.mhc_project(
+                inputs, self.decode_gate, None, self.decode_window if defer_reduction else None
+            )
+            ffn_mixes = MHCMixes(pre=pre, post=post, comb=comb)
+            if (
+                mhc_state is not None
+                and hasattr(self, "decode_window")
+                and hasattr(next_layer, "decode_mhc_qkv")
+                and can_run_decode_moe(next_layer, normalized)
+            ):
+                # W2, TP reduction and the next mHC/Q-A/KV boundary share one launch.
+                inputs = [
+                    normalized,
+                    residual,
+                    *ffn_mixes,
+                    next_layer.hc_attn_fn,
+                    next_layer.hc_attn_scale,
+                    next_layer.hc_attn_base,
+                    next_layer.input_layernorm.weight,
+                ]
+                boundary = (
+                    inputs,
+                    next_layer.decode_mhc_qkv,
+                    next_layer.self_attn.decode_qkv_scale,
+                    self.decode_window,
+                )
+                hidden_states, y, post, comb, next_pre, _, _, projected = decode_experts(
+                    self.mlp.experts, normalized, gate, input_ids, boundary=boundary
+                )
+                mhc_state.attention_qkv = (projected, None)
+                mhc_state.attention_inputs = (y, MHCMixes(pre=next_pre, post=post, comb=comb))
+                return hidden_states, pre
+            x = decode_experts(self.mlp.experts, normalized, gate, input_ids)
+        else:
+            residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
         if mhc_state is not None and next_layer is not None:
             prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes, mhc_state)
             if prepared is not None:
@@ -2665,6 +2754,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def process_weights_after_loading(self) -> None:
         self.model.process_weights_after_loading()
+        prepare_decode_qkv(self.model.layers)
+        prepare_decode_moe(self.model.layers)
+        prepare_tp_window(self.model.layers)
+
+    def close_decode_resources(self):
+        release_tp_window(self.model.layers)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.filter_unused_checkpoint_weights and any(

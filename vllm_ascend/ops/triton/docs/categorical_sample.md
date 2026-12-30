@@ -17,7 +17,7 @@
   5. For greedy rows, use the prepared block maxima/argmax metadata to return the global argmax.
 - **Fused single-kernel path** (Atlas A2 and Atlas A3 with `vocab_size <= 524288`): `_fused_sample_kernel` performs the prepare scan and the coarse/fine/token selection inside one kernel, using up to the available Vector Core count with grid-stride token processing. Batch size does not restrict fused dispatch. The per-token hierarchical stats (block max/argmax, fine-block masses) stay in registers instead of global workspaces, so a call costs one launch and one output allocation instead of two launches and six workspace allocations. `NUM_BLOCKS` is compile-time specialized per padded coarse-block count and bounded at 64 (64 × 8192 = 524288 vocabulary elements). A2/A3 inputs above this vocabulary bound take the two-kernel path. Ascend 950 (A5) always takes the two-kernel path because A5 hardware is unavailable for fused performance validation. The random stream keeps the exact `tl.rand(tl.randint(seed, pos), 1)`-once-per-token call order of the two-kernel path, so under the same seed both paths produce token-for-token identical output. Draft seed stepping mirrors the two-kernel path: the cache column is applied as the speculative step only when a logits cache is supplied.
 - **Supported modes**:
-    - Atlas A2 and Atlas A3: fused single-kernel path for `vocab_size <= 524288`; two-kernel path for larger vocabularies.
+    - Atlas A2 and Atlas A3: fused single-kernel path for `vocab_size <= 524288` except for the A2 draft bias case described below; two-kernel path for larger vocabularies.
     - Ascend 950 (A5): two-kernel path for all supported shapes. The fused path remains disabled pending A5 performance validation.
 
 ## Parameters
@@ -40,6 +40,8 @@
 | `sampled_token_ids` | Output | Sampled token ID for each input row, shape `[num_tokens]` | int64 | ND |
 
 ## Constraints
+
+On A2, a single draft row with at least 8192 FP32 or BF16 logits and matching bias uses the two-kernel path when both vocabulary dimensions have unit stride. The first pass adds the bias in FP32 and rounds to the original dtype before cache writes and temperature scaling. For random rows, the second pass repeats the same rounding on the selected block. Greedy rows use the prepared argmax and skip the probability scans. The original logits remain unchanged.
 
 - `logits` must be rank 2 with shape `[num_tokens, vocab_size]`, `vocab_size > 0`, and `logits.stride(-1) == 1`. The current single-operator tests cover fp32 and bf16.
 - `expanded_idx_mapping.shape == [num_tokens]`; valid rows index `temperature` and `seed` by request state. A negative mapping is treated as an invalid/padded request by the kernel and must not be used to write `logits_cache`.

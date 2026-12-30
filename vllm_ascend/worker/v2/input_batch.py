@@ -98,6 +98,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    prepared_cache_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None = None
 
     @classmethod
     def make_dummy(

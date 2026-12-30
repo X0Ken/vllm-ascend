@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Packed input projections for DeepSeek V4.1 Flash on Ascend 950."""
+"""Packed input projections for DeepSeek V4.1 Flash on Ascend."""
 
 import torch
+import torch_npu
+from vllm.logger import logger
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 QKV_INPUT_WIDTH = 5120
 Q_A_WIDTH = 1280
@@ -147,3 +151,80 @@ def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions, *, pa
     if aux_stream is not None:
         torch.npu.current_stream().wait_stream(aux_stream)
     return q, (q_quant, q_scale) if fused_indexer else q_norm
+
+
+def prepare_decode_qkv(layers):
+    """Pack unsharded W8A8 Q-A/KV and the eight-head Q-B shard after quantization."""
+    if not hasattr(torch.ops._C_ascend, "dsv41_qkv_norm") or not get_current_hardware_profile().supports(
+        HardwareCapability.DSV41_SMALL_DECODE
+    ):
+        return
+    count = 0
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None or getattr(attn, "packed_cache_ops", None) is not None:
+            continue
+        qa, kv, qb = attn.wq_a, attn.wkv, attn.wq_b
+        if (
+            not attn.v41_impl.multistream_dsv4_dsa_overlap
+            or attn.nope_head_dim != 448
+            or attn.head_dim != SWA_KV_WIDTH
+            or any(
+                norm.variance_epsilon != 1e-20
+                or norm.weight.dtype != torch.bfloat16
+                or getattr(norm, "bias_loaded", False)
+                for norm in (attn.q_norm, attn.kv_norm)
+            )
+            or any(
+                proj.weight.device.type != "npu"
+                or proj.weight.dtype != torch.int8
+                or proj.weight.shape != shape
+                or getattr(proj, "bias", None) is not None
+                or not hasattr(proj, "weight_scale")
+                or proj.weight_scale.dtype != torch.bfloat16
+                or proj.weight_scale.numel() != shape[1]
+                for proj, shape in ((qa, (5120, 1280)), (kv, (5120, 512)), (qb, (1280, 4096)))
+            )
+        ):
+            continue
+        merged = torch.cat([torch_npu.npu_format_cast(proj.weight, 2) for proj in (qa, kv)], dim=1)
+        scales = torch.cat([proj.weight_scale.reshape(-1) for proj in (qa, kv)])
+        # One Cube consumes a 256-column stripe in K32 order.
+        query = torch_npu.npu_format_cast(qb.weight, 2).T.reshape(8, 2, 256, 40, 32)
+        query = query.transpose(2, 3).contiguous().view(8, -1)
+        # Gather byte offsets and alternating signs for interleaved RoPE.
+        indices = torch.arange(64, device="cpu", dtype=torch.int32)
+        table = torch.cat([4 * (indices ^ 1), (2 * (indices % 2) - 1).float().view(torch.int32)])
+        attn.register_buffer("decode_qkv_weight", torch_npu.npu_format_cast(merged, 29), persistent=False)
+        attn.register_buffer("decode_qkv_scale", scales, persistent=False)
+        attn.register_buffer("decode_query_weight", query, persistent=False)
+        attn.register_buffer("decode_rotary_table", table.to(merged.device), persistent=False)
+        if hasattr(torch.ops._C_ascend, "paged_decode_attention"):
+            table[64:].view(torch.float32).neg_()
+            attn.register_buffer("decode_inverse_table", table.to(merged.device), persistent=False)
+        count += 1
+    if count:
+        logger.info("Prepared W8A8 decode QKV projections for %d layers", count)
+
+
+def project_w8a8_decode_qkv(attn, hidden_states, cos, sin, swa, projected=None):
+    """Return rotated queries and both indexer input formats, updating SWA in place."""
+    if projected is None:
+        x, scale = torch_npu.npu_dynamic_quant(hidden_states)
+        projected = torch_npu.npu_quant_matmul(
+            x, attn.decode_qkv_weight, attn.decode_qkv_scale, pertoken_scale=scale, output_dtype=torch.bfloat16
+        )
+    qr, qi, qs = torch.ops._C_ascend.dsv41_qkv_norm(
+        projected,
+        attn.q_norm.weight,
+        attn.kv_norm.weight,
+        cos,
+        sin,
+        attn.decode_rotary_table,
+        attn.dsa_attn.swa_cache_layer.kv_cache,
+        swa.slot_mapping,
+    )
+    q = torch.ops._C_ascend.dsv41_query_rope(
+        qi, qs, attn.decode_query_weight, attn.wq_b.weight_scale, cos, sin, attn.decode_rotary_table
+    )
+    return q, qr, (qi, qs)

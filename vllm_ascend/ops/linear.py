@@ -164,6 +164,18 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        packed = getattr(layer, "decode_output_b", None)
+        if (
+            packed is not None
+            and bias is None
+            and x.ndim == 2
+            and x.shape[0] in (5, 6)
+            and x.shape[1] == 1024
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and torch.npu.is_current_stream_capturing()
+        ):
+            return torch.ops._C_ascend.bf16_decode_projection(x, packed, True)
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 

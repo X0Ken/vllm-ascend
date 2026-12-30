@@ -4,7 +4,7 @@
 
 `dsv41_rmsnorm_rope_cache` fuses post-WKV RMSNorm, interleaved partial RoPE,
 and the in-place paged SWA cache write on Ascend A2 for multistream
-pure decode with 48 to 96 rows. The attention path
+pure decode with up to 96 rows. The attention path
 and operator tests use a single wrapper, which validates the tensors, extracts
 strides, and returns `False` without writing if the input is unsupported. The
 projection GEMM remains separate.
@@ -23,7 +23,7 @@ where the sign is negative for even lanes.
 | `norm_weight` | RMSNorm scale | Contiguous `[512]` |
 | `cos`, `sin` | Per-token RoPE tables | `[T, ..., 64]` |
 | `cache` | In-place output | BF16 `[blocks, block_size, 1, 512]` |
-| `slot_mapping` | Physical `[block, offset]` per row | INT32 or INT64 `[T, 2]` |
+| `slot_mapping` | Physical `[block, offset]` per row | INT32 or INT64 `[T, 2]` or rowwise linear slots `[T]` |
 | `eps`, `nope_dim` | RMSNorm epsilon and non-rotary width | Scalar parameters (`nope_dim=448`) |
 
 ## Constraints
@@ -44,10 +44,19 @@ and weight partners through masked 512-lane loads. Its replacement loads weights
 once per program, extracts the rounded 64-lane suffix, gathers partners within
 that suffix, and writes the non-rotary prefix and rotary suffix separately.
 
-All eligible nonempty batches use the same grid-stride loop with
+For fewer than 48 rows, the attention caller selects native RMSNorm followed by
+a per-row rotary store. With linear draft slots the store divides the slot by
+the logical page size before applying the physical page and row strides. Negative
+slots skip the store. The linear variant specializes on page size and rounds
+the rotation tables to BF16 before FP32 arithmetic to match DSpark's native
+rotary operator on A2. DSpark uses the linear
+writer for small draft batches with standard unpacked pages. Unsupported
+layouts retain the original projection and cache writer.
+
+Larger batches use the same grid-stride loop with
 `min(num_tokens, get_vectorcore_num())` programs. On a 40-vector-core A2,
 1024 and 4096 rows both launch 40 programs. The attention path retains the
-48 to 96 row dispatch range and uses the original three-operator path for unsupported
+96 row dispatch limit and uses the original three-operator path for unsupported
 inputs, including replicated PCP writes with global metadata, packed caches,
 and RMSNorm with a loaded bias. The kernel does not specialize on token count;
 it still specializes on the compile-time dimensions, epsilon, and strides.

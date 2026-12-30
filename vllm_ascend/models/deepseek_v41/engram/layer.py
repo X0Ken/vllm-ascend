@@ -8,7 +8,7 @@
 
 import torch
 from torch import nn
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -67,6 +67,13 @@ class AscendEngram(nn.Module):
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
 
+    @staticmethod
+    def _project_decode_rows(rows, shard):
+        local = torch.nn.functional.linear(rows, shard)
+        gathered = get_tp_group().all_gather(local, dim=0)
+        # Drop each stripe's 32 padding channels and undo rank-major ordering.
+        return gathered.view(8, 6, 20, 192)[..., :160].permute(1, 2, 0, 3).contiguous().view(6, 25600)
+
     def supports_packed_lookup(self) -> bool:
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -86,6 +93,14 @@ class AscendEngram(nn.Module):
             kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
             if hasattr(self, "hbm_gate_weight"):
                 return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
+        elif (
+            hasattr(self, "decode_wkv_shard")
+            and rows.shape == (6, 6144)
+            and rows.dtype == torch.bfloat16
+            and rows.is_contiguous()
+            and torch.npu.is_current_stream_capturing()
+        ):
+            kv = self._project_decode_rows(rows, self.decode_wkv_shard)
         else:
             kv = self.wkv(rows)
         if rotation is not None:

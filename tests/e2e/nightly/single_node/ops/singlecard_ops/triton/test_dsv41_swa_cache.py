@@ -96,19 +96,25 @@ def test_dsv41_rmsnorm_rope_cache_rejects_other_rotary_widths():
     assert not dsv41_rmsnorm_rope_cache(projected, weight, cos, sin, cache, slots, EPS, HEAD_DIM - other_rope_dim)
 
 
-@pytest.mark.parametrize("tokens", [8, 48, 96, 1024, 4096])
+@pytest.mark.parametrize(
+    "tokens,linear", [(6, True), (47, True), (8, False), (48, False), (96, False), (1024, False), (4096, False)]
+)
 @torch.inference_mode()
-def test_dsv41_rmsnorm_rope_cache_graph_replay_uses_updated_inputs_and_slots(tokens):
+def test_dsv41_rmsnorm_rope_cache_graph_replay_uses_updated_inputs_and_slots(tokens, linear):
     _require_fusion_hardware()
     torch.manual_seed(73)
-    block_size = 128
+    block_size = 32 if linear else 128
     num_blocks = (tokens + block_size - 1) // block_size
     projected = torch.randn(tokens, HEAD_DIM, dtype=torch.bfloat16, device="npu")
     weight = torch.randn(HEAD_DIM, dtype=torch.bfloat16, device="npu")
     angles = torch.randn(tokens, 1, 1, ROPE_DIM, device="npu")
     cos, sin = angles.cos(), angles.sin()
     cache = torch.zeros(num_blocks, block_size + 1, 1, HEAD_DIM, dtype=torch.bfloat16, device="npu")[:, :block_size]
-    slots = torch.full((tokens, 2), -1, dtype=torch.int64, device="npu")
+    slots = (
+        torch.full((tokens,), -1, dtype=torch.int32, device="npu")
+        if linear
+        else torch.full((tokens, 2), -1, dtype=torch.int64, device="npu")
+    )
 
     def run():
         assert dsv41_rmsnorm_rope_cache(projected, weight, cos, sin, cache, slots, EPS, NOPE_DIM, rowwise=tokens < 48)
@@ -126,13 +132,24 @@ def test_dsv41_rmsnorm_rope_cache_graph_replay_uses_updated_inputs_and_slots(tok
     flat_slots = torch.arange(tokens - 1, -1, -1)
     replay_slots = torch.stack((flat_slots // block_size, flat_slots % block_size), -1)
     replay_slots[::7] = -1
-    slots.copy_(replay_slots)
+    flat_slots[::7] = -1
+    slots.copy_(flat_slots if linear else replay_slots)
     cache.zero_()
     graph.replay()
     torch.npu.synchronize()
 
-    expected_rows = _reference(projected.cpu(), weight.cpu(), cos.cpu(), sin.cpu())
+    if linear:
+        # Match DSpark's native rotary precision, including FP32 table conversion.
+        native = torch_npu.npu_rms_norm(projected, weight, epsilon=EPS)[0]
+        suffix = native[:, None, None, NOPE_DIM:]
+        suffix.copy_(torch_npu.npu_rotary_mul(suffix, cos, sin, rotary_mode="interleave"))
+        expected_rows = native.cpu()
+    else:
+        expected_rows = _reference(projected.cpu(), weight.cpu(), cos.cpu(), sin.cpu())
     expected_cache = torch.zeros_like(cache.cpu())
     valid = replay_slots[:, 0] >= 0
     expected_cache[replay_slots[valid, 0], replay_slots[valid, 1], 0] = expected_rows[valid]
-    torch.testing.assert_close(cache.cpu().float(), expected_cache.float(), atol=0.035, rtol=0.01)
+    if linear:
+        torch.testing.assert_close(cache.cpu(), expected_cache, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(cache.cpu().float(), expected_cache.float(), atol=0.035, rtol=0.01)

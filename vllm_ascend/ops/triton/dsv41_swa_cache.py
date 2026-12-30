@@ -37,11 +37,20 @@ def _dsv41_rope_cache_row_kernel(
     CACHE_TOKEN_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
+    LINEAR_PAGE_SIZE: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     slot = slot_mapping + token * SLOT_TOKEN_STRIDE
-    block = tl.load(slot).to(tl.int64)
-    offset = tl.load(slot + 1).to(tl.int64)
+    first = tl.load(slot).to(tl.int64)
+    if LINEAR_PAGE_SIZE:
+        # Draft context slots are linear. Resolve the page here because
+        # adjacent physical pages can be separated by padding.
+        physical = tl.maximum(first, 0)
+        block = tl.where(first >= 0, physical // LINEAR_PAGE_SIZE, -1)
+        offset = physical % LINEAR_PAGE_SIZE
+    else:
+        block = first
+        offset = tl.load(slot + 1).to(tl.int64)
     if (block >= 0) & (offset >= 0):
         nope_dim: tl.constexpr = HEAD_DIM - ROPE_DIM
         dims = tl.arange(0, HEAD_DIM)
@@ -50,6 +59,10 @@ def _dsv41_rope_cache_row_kernel(
         rotary = extract_slice(normalized, (nope_dim,), (ROPE_DIM,), (1,)).to(tl.float32)
         cos_value = tl.load(cos + token * COS_TOKEN_STRIDE + rotary_dims).to(tl.float32)
         sin_value = tl.load(sin + token * SIN_TOKEN_STRIDE + rotary_dims).to(tl.float32)
+        if LINEAR_PAGE_SIZE:
+            # Match the draft's native BF16 npu_rotary_mul rounding with FP32 tables.
+            cos_value = cos_value.to(tl.bfloat16).to(tl.float32)
+            sin_value = sin_value.to(tl.bfloat16).to(tl.float32)
         partner = tl.gather(rotary, rotary_dims ^ 1, 0)
         rotated = rotary * cos_value + partner * sin_value * tl.where(rotary_dims % 2 == 0, -1.0, 1.0)
 
@@ -119,6 +132,7 @@ def dsv41_rmsnorm_rope_cache(
     Set rowwise for small decode batches to preserve native RMSNorm rounding.
     Fusion supports 448 NoPE and 64 RoPE dimensions. The physical
     ``[block, offset]`` coordinates must be in bounds and unique when valid.
+    Rowwise mode also accepts linear physical slots.
     A negative coordinate masks the entire store. The cache uses its actual
     block and row strides. A valid empty batch succeeds without launching.
     """
@@ -157,13 +171,16 @@ def dsv41_rmsnorm_rope_cache(
             or rotary.device != device
         ):
             return False
+    linear = slot_mapping.ndim == 1
+    if linear:
+        if not rowwise or cache.shape[1] == 0:
+            return False
+    elif slot_mapping.ndim != 2 or slot_mapping.shape[1] != 2 or slot_mapping.stride(1) != 1:
+        return False
     if (
-        slot_mapping.ndim != 2
-        or slot_mapping.shape[0] < num_tokens
-        or slot_mapping.shape[1] != 2
+        slot_mapping.shape[0] < num_tokens
         or slot_mapping.device != device
         or slot_mapping.dtype not in (torch.int32, torch.int64)
-        or slot_mapping.stride(1) != 1
     ):
         return False
 
@@ -185,6 +202,7 @@ def dsv41_rmsnorm_rope_cache(
             cache.stride(1),
             HEAD_DIM,
             ROPE_DIM,
+            cache.shape[1] if linear else 0,
             enable_fp_fusion=False,
         )
     elif num_tokens:

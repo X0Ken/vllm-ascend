@@ -35,7 +35,8 @@ examples and links together.
 
 | Module | Runner ownership | Documentation |
 | --- | --- | --- |
-| [engram_lookback.py](engram_lookback.py) | `models/deepseek_v41/engram/model_state.py` | [engram.md](docs/engram.md) |
+| [decode_metadata.py](decode_metadata.py) | `models/deepseek_v41/decode_metadata.py` | [decode_metadata.md](docs/decode_metadata.md) |
+| [engram_lookback.py](engram_lookback.py) | `models/deepseek_v41/engram/model_state.py` | [engram.md](docs/engram.md), [engram_lookback.md](docs/engram_lookback.md) |
 | [apply_grammar_bitmask.py](apply_grammar_bitmask.py) | `triton_kernel_overrides.py` | [apply_grammar_bitmask.md](docs/apply_grammar_bitmask.md) |
 | [block_table/compute_slot_mappings.py](block_table/compute_slot_mappings.py) | `worker/v2/block_table.py` | [compute_slot_mappings.md](docs/compute_slot_mappings.md) |
 | [mamba/precopy.py](mamba/precopy.py) | `triton_kernel_overrides.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
@@ -110,6 +111,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [sharded_indexer.py](sharded_indexer.py) | DCP candidate transport and causal metadata |
 | [dspark_swa_indices.py](dspark_swa_indices.py) | Model/attention primitive or shared utility |
 | [dsv41_flashmla_prefill.py](dsv41_flashmla_prefill.py) | DeepSeek V4.1 [FlashMLA prefill page plans and index packing](docs/dsv41_flashmla_prefill.md) |
+| [mhc_collapse.py](mhc_collapse.py) | DeepSeek V4.1 [four-stream decode output](docs/mhc_collapse.md) |
 | [engram_gate.py](engram_gate.py) | Model/attention primitive or shared utility |
 | [engram_hash.py](engram_hash.py) | Model/attention primitive or shared utility |
 | [engram_lookup.py](engram_lookup.py) | Model/attention primitive or shared utility |

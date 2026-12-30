@@ -17,19 +17,24 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from copy import copy
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.triton_utils import tl, triton
+from vllm.logger import logger
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.deepseek_v41.decode_metadata import DecodeLayout
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
+from vllm_ascend.ops.triton.engram_lookback import prepare_decode_pages, prepare_decode_row
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
 
@@ -100,6 +105,24 @@ class EngramModelState(AscendModelState):
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
         self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
+        self._decode_template = None
+        self._prepared_row = None
+        self._metadata_graph = None
+        self._decode_layout = None
+        self._plan_tables = None
+        self._prepared_metadata = None
+        self._decode_supported = (
+            self.max_num_reqs == 1
+            and HAS_TRITON
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method == "dspark"
+            and vllm_config.speculative_config.num_speculative_tokens == 5
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and not vllm_config.cache_config.swa_bounded_replay
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_SMALL_DECODE)
+        )
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
@@ -116,6 +139,7 @@ class EngramModelState(AscendModelState):
                 }
 
     def add_request(self, req_index: int, new_req_data) -> None:
+        self._decode_template = None
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
@@ -138,6 +162,171 @@ class EngramModelState(AscendModelState):
         finally:
             super().finish_execution(failed=failed)
 
+    def decode_capture_bounds(self, desc):
+        """Capture only graphs whose compressed prefix fits in the 512-key budget."""
+        if not self._decode_supported or desc.num_tokens != 6 or self.decoder_replay_state is not None:
+            return ()
+        layers = [module for module in self.model.modules() if getattr(module, "decode_rows", None) == 6]
+        if not layers or not all(hasattr(layer, "decode_window") for layer in layers):
+            return ()
+        self._decode_attentions = [
+            layer.self_attn for layer in layers if layer.self_attn.v41_impl.role.has_long_context
+        ]
+        if not self._decode_attentions or any(
+            attn.v41_impl.topology.index_topk != 512 for attn in self._decode_attentions
+        ):
+            return ()
+        # floor(length / 2) still fits 512 at 1025.
+        return (512, 1025)
+
+    def set_decode_capture_bound(self, limit):
+        for attn in self._decode_attentions:
+            ratio = attn.v41_impl.role.compress_ratio
+            attn.decode_full_prefix = bool(limit and ratio in (1, 2) and limit // ratio <= 512)
+
+    @torch.inference_mode()
+    def warmup_decode_metadata(self, runner):
+        """Build length-indexed CANN plans before the first streaming request."""
+        if (
+            not self._decode_supported
+            or not getattr(self, "_decode_attentions", None)
+            or self.max_model_len != 8192
+            or self.device_metadata is not None
+            or self.decoder_replay_state is not None
+            or self.decoder_replay is not None
+            or self.pcp_manager is not None
+            or self.lookback_token_ids is None
+            or runner.dcp_size != 1
+            or runner.input_buffers.use_upstream_inputs
+            or getattr(self, "_offload_req_ids", None) is not None
+            or self._plan_tables is not None
+        ):
+            return
+        tables = runner.block_tables
+        if (
+            list(tables.block_sizes) != [128, 32, 32] + [128] * 22
+            or tables.slot_mappings.shape != (25, 2048)
+            or tables.cp_size != 1
+            or not hasattr(tables, "sliding_window_reach")
+        ):
+            return
+        batch = AscendInputBatch.make_dummy(
+            1, 6, runner.input_buffers, max_query_len=6, is_padding=False, uniform_token_count=6
+        )
+        blocks = tables.get_dummy_block_tables(1)
+        slots = tables.get_dummy_slot_mappings(6)
+        layout = DecodeLayout()
+        output = super().prepare_attn(
+            batch,
+            CUDAGraphMode.FULL,
+            blocks,
+            slots,
+            runner.attn_groups,
+            runner.kv_cache_config,
+            model_specific_attn_metadata=layout,
+        )
+        if layout.bind(output, blocks, slots):
+            prepare_decode_pages(
+                runner.req_states,
+                batch,
+                runner.input_buffers.query_start_loc,
+                self.lookback_token_ids,
+                tables,
+                metadata=layout,
+                warmup=True,
+            )
+            self._plan_tables = layout.tables
+            logger.info("Warmed single-launch verification metadata with %d native plans", len(self._plan_tables))
+
+    def prepare_decode_inputs(self, runner, scheduler, req, desc, num_loras):
+        """Reuse immutable mappings only within one unpadded, fixed-width request."""
+        self._prepared_row = None
+        states = runner.req_states
+        if (
+            not self._decode_supported
+            or req.has_prefill
+            or len(req.req_ids) != 1
+            or req.num_tokens != 6
+            or desc.cg_mode != CUDAGraphMode.FULL
+            or desc.num_tokens != 6
+            or desc.num_reqs not in (None, 1)
+            or req.num_draft_tokens_np is None
+            or req.num_draft_tokens_np[0] != 5
+            or req.idx_mapping_np[0] != 0
+            or req.num_scheduled_tokens[0] != 6
+            or num_loras
+            or scheduler.has_structured_output_requests
+            or self.kvpp_is_dummy_run
+            or req.num_computed_prefill_tokens_np[0] < req.prefill_len_np[0]
+            or self.pcp_manager is not None
+            or runner.dcp_size != 1
+            or runner.adaptive_verification is not None
+            or not runner._can_skip_spec_cpu_length_sync()
+            or runner.model_config.rswa_window is not None
+            or self.num_new_sampled_tokens_per_step != 1
+            or self.lookback_token_ids is None
+            or self.lookback_token_ids.shape != (1, 3)
+            or states.draft_tokens.shape != (1, 5)
+            or not states.draft_tokens.is_contiguous()
+            or states.last_sampled_tokens.numel() != 1
+            or states.all_token_ids.gpu.stride(-1) != 1
+            or runner.input_buffers.query_start_loc.numel() not in (2, 3)
+        ):
+            self._decode_template = None
+            return None
+        template = self._decode_template
+        if template is None or template.req_ids != req.req_ids:
+            batch = runner._prepare_inputs_impl(scheduler, req, desc)
+            if (
+                batch.num_reqs_after_padding == 1
+                and batch.num_tokens_after_padding == 6
+                and batch.is_padding is not None
+            ):
+                self._decode_template = copy(batch)
+            return batch
+        runner._check_finegrained_tp_graph_step(desc.cg_mode)
+        runner._update_seq_lens_cpu(scheduler, req)
+        runner.eplb.set_batch_phase(False)
+        batch = copy(template)
+        batch.req_ids = req.req_ids
+        batch.idx_mapping_np = req.idx_mapping_np
+        batch.num_scheduled_tokens = req.num_scheduled_tokens
+        batch.num_draft_tokens_per_req = req.num_draft_tokens_np
+        batch.num_computed_tokens_np = states.num_computed_tokens_np[req.idx_mapping_np]
+        batch.prefill_len_np = req.prefill_len_np
+        batch.num_computed_prefill_tokens_np = req.num_computed_prefill_tokens_np
+        batch.max_seq_len_np = req.max_seq_len_np
+        batch.is_prefilling_np = req.is_prefilling_np
+        batch.prefill_runs_as_decode_np = req.prefill_runs_as_decode_np
+        batch.decode_graph_eligible = req.decode_graph_eligible
+        batch.seq_lens_cpu_upper_bound = torch.from_numpy(batch.num_computed_tokens_np + req.num_scheduled_tokens)
+        tables = runner.block_tables
+        self._prepared_metadata = None
+        if (
+            hasattr(tables, "sliding_window_reach")
+            and tables.num_kv_cache_groups == 25
+            and tables.slot_mappings.shape == (25, 2048)
+            and tables.slot_mappings.is_contiguous()
+            and tables.num_blocks.gpu.shape == (25, 1)
+            and tables.num_blocks.gpu.is_contiguous()
+            and tables.cp_size == 1
+            and self.max_model_len <= 8192
+            and min(tables.block_sizes) >= 32
+            and all(t.shape[0] == 1 and t.shape[1] <= 256 for t in tables.input_block_tables)
+        ):
+            layout = self._decode_layout
+            if layout is not None and list(tables.block_sizes) == [128, 32, 32] + [128] * 22:
+                self._prepared_metadata = batch
+            else:
+                layout = None
+            batch.prepared_cache_inputs = prepare_decode_pages(
+                states, batch, runner.input_buffers.query_start_loc, self.lookback_token_ids, tables, metadata=layout
+            )
+        else:
+            prepare_decode_row(states, batch, runner.input_buffers.query_start_loc, self.lookback_token_ids)
+        self._prepared_row = batch
+        return batch
+
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -153,6 +342,15 @@ class EngramModelState(AscendModelState):
         # prepare_inputs runs before any forward context, so the graph mode of
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
+        self.decode_length_bound = 0
+        if (
+            getattr(self, "_prepared_row", None) is input_batch
+            and not for_capture
+            and not input_batch.has_prefill
+            and input_batch.seq_lens_cpu_upper_bound is not None
+            and input_batch.seq_lens_cpu_upper_bound.device.type == "cpu"
+        ):
+            self.decode_length_bound = int(input_batch.seq_lens_cpu_upper_bound[0])
         if self._replay_groups is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
@@ -232,6 +430,69 @@ class EngramModelState(AscendModelState):
         # padded, graph-shaped buffer above.
         if model_specific_attn_metadata is None and has_replay_start:
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        if (
+            getattr(self, "_prepared_row", None) is input_batch
+            and not for_capture
+            and ubatch_idx == 0
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and model_specific_attn_metadata is None
+            and self.device_metadata is None
+            and self.decoder_replay_state is None
+            and self.decoder_replay is None
+            and getattr(self, "_offload_req_ids", None) is None
+            and getattr(self.kvpp_runtime, "scheduler", None) is None
+            and len(block_tables) == 25
+            and isinstance(slot_mappings, torch.Tensor)
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            tensors = (
+                input_batch.positions,
+                input_batch.seq_lens,
+                input_batch.query_start_loc,
+                slot_mappings,
+                *block_tables,
+            )
+            binding = (
+                id(kv_cache_config),
+                id(attn_groups),
+                input_batch.attn_state,
+                tuple((t.data_ptr(), t.shape, t.stride(), t.dtype) for t in tensors),
+            )
+            if self._metadata_graph is None:
+                # All dynamic lengths and page IDs are device inputs. Keep the allocation
+                # owners and metadata views alive through every replay of this graph.
+                graph = torch.npu.NPUGraph()
+                stream = torch.npu.Stream()
+                stream.wait_stream(torch.npu.current_stream())
+                layout = (
+                    DecodeLayout()
+                    if input_batch.prepared_cache_inputs is not None and self._plan_tables is not None
+                    else None
+                )
+                with torch.npu.graph(graph, stream=stream):
+                    output = super().prepare_attn(
+                        input_batch,
+                        cudagraph_mode,
+                        block_tables,
+                        slot_mappings,
+                        attn_groups,
+                        kv_cache_config,
+                        model_specific_attn_metadata=layout,
+                    )
+                if layout is not None and layout.bind(output, block_tables, slot_mappings, warmed=self._plan_tables):
+                    self._decode_layout = layout
+                self._metadata_graph = (binding, graph, output, tensors, stream)
+                logger.info_once("Captured decode metadata for %d cache groups", len(block_tables))
+            saved, graph, output, _, _ = self._metadata_graph
+            if saved == binding:
+                if self._prepared_metadata is input_batch:
+                    logger.info_once("Single-launch decode metadata active for 25 groups, 24 slot views and 5 plans")
+                else:
+                    graph.replay()
+                self.block_tables, self.slot_mappings = block_tables, slot_mappings
+                self.kv_cache_config = kv_cache_config
+                self.attn_metadata = output
+                return output
         attn_metadata = super().prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -276,7 +537,7 @@ class EngramModelState(AscendModelState):
         if dummy:
             # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
-        else:
+        elif getattr(self, "_prepared_row", None) is not batch:
             all_token_ids = req_states.all_token_ids.gpu
             depth = window.shape[1]
             from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel

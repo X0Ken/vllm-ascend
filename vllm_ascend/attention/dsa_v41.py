@@ -20,6 +20,7 @@ from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
@@ -60,6 +61,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.input_projections import project_w8a8_decode_qkv
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -100,8 +102,9 @@ def dsa_v41_forward(
     attn = forward_context.no_compile_layers[layer_name]
     if activation is None:
         attn.v41_impl.forward(attn, None, hidden_states, output)
+    elif gemm_scale is None:
+        attn.v41_impl.forward(attn, None, hidden_states, output, projected_qkv=activation)
     else:
-        assert gemm_scale is not None
         attn.v41_impl.forward(attn, None, hidden_states, output, packed_input=(activation, gemm_scale))
 
 
@@ -498,6 +501,7 @@ class AscendDSAV41Impl:
         global_metadata,
         *,
         start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
+        projected_qkv=None,
     ):
         """Prepare rank-local queries and replicated caches.
 
@@ -513,7 +517,23 @@ class AscendDSAV41Impl:
             else (None, None)
         )
         finish_swa_cache_write = None
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        # The fused writer owns local page coordinates. PCP still needs its
+        # gather callback, and packed caches use a different physical layout.
+        fused_query = (
+            hasattr(attn, "decode_qkv_weight")
+            and hidden_states.shape[0] in (5, 6)
+            and hidden_states.dtype == torch.bfloat16
+            and start_swa_cache_write is None
+            and local_metadata.swa.global_metadata is None
+            and local_metadata.swa.slot_mapping.ndim == 2
+            and local_metadata.swa.slot_mapping.shape[1] == 2
+            and cos.dtype == sin.dtype == torch.float32
+        )
+        if fused_query:
+            q, qr, quantized = project_w8a8_decode_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected_qkv)
+            if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                qr = quantized
+        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
             q, qr, finish_swa_cache_write = self._multistream_qkv(
                 attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
             )
@@ -539,9 +559,11 @@ class AscendDSAV41Impl:
             finish_swa_cache_write()
         prepared_indexer = None
         if q is not None:
-            self._apply_rotary(attn, q, cos, sin)
+            if not fused_query:
+                self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
-            prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
+            if not (getattr(attn, "decode_full_prefix", False) and torch.npu.is_current_stream_capturing()):
+                prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
 
@@ -615,7 +637,17 @@ class AscendDSAV41Impl:
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
             padded = F.pad(output, (0, 0, 0, 0, 0, hidden_states.shape[0] - output.shape[0]), value=0.0)
-        attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
+        if (
+            hasattr(attn, "decode_output_a")
+            and padded.shape[0] in (5, 6)
+            and padded.is_contiguous()
+            and padded.dtype == torch.bfloat16
+            and torch.npu.is_current_stream_capturing()
+        ):
+            grouped = torch.ops._C_ascend.bf16_decode_projection(padded.view(-1, 4096), attn.decode_output_a, False)
+            projected.copy_(attn.wo_b(grouped))
+        else:
+            attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
     def _multistream_qkv(
@@ -910,6 +942,110 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
+    def _paged_decode(self, attn, q, metadata, indices, cos, sin):
+        """Fuse inverse RoPE with BS1 window attention and reuse gathered keys within a source group."""
+        swa = metadata.swa
+        tokens = q.shape[0]
+        if (
+            not hasattr(attn, "decode_inverse_table")
+            or tokens not in (5, 6)
+            or not torch.npu.is_current_stream_capturing()
+            or q.shape != (tokens, 8, 512)
+            or q.dtype != torch.bfloat16
+            or not q.is_contiguous()
+            or swa.num_reqs != 1
+            or swa.num_actual_tokens != tokens
+            or swa.num_input_tokens != tokens
+            or swa.global_metadata is not None
+            or swa.replay_block_table is not None
+            or swa.ori_mask_mode != (4 if tokens == 6 else 0)
+            or swa.ori_win_left != 127
+            or swa.ori_win_right != 0
+            or bool(swa.causal) != (tokens == 6)
+            or (swa.ori_topk_length is not None) != (tokens == 5)
+            or (swa.ori_sparse_indices is not None) != (tokens == 5)
+            or attn.window_size != 128
+            or abs(attn.softmax_scale - 512**-0.5) > 1e-8
+            or cos.dtype != torch.float32
+            or sin.dtype != torch.float32
+            or attn.attn_sink.dtype != torch.float32
+        ):
+            return None
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if cache.dtype != torch.bfloat16 or cache.shape[1:] != (128, 1, 512):
+            return None
+        ratio = self.role.compress_ratio if self.role.has_long_context else 0
+        seq = swa.seq_lens[:1]
+        source = pages = lengths = previous = None
+        dense = getattr(attn, "decode_full_prefix", False)
+        if ratio:
+            source = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
+            pages = metadata.attention.block_table[:1]
+            if (
+                source.dtype != torch.bfloat16
+                or source.shape[1:] != (128 // ratio, 1, 512)
+                or pages.shape[1] < swa.block_table.shape[1]
+            ):
+                return None
+        if ratio and not dense:
+            state = attn.shared_state
+            if (
+                tokens != 6
+                or ratio not in (1, 2)
+                or self.topology.index_topk != 512
+                or state.topk_lengths is None
+                or indices is None
+                or indices.shape != (6, 512)
+                or indices.data_ptr() != state.topk_indices.data_ptr()
+                or swa.block_table.shape[1] > 128
+            ):
+                return None
+            lengths = state.topk_lengths[:6]
+            # Each index writer overwrites the same buffer. Only adjacent consumers on
+            # the same stream with identical source and page coordinates can reuse it.
+            key = (
+                self.role.kv_source_layer,
+                self.role.index_source_layer,
+                ratio,
+                torch.npu.current_stream().npu_stream,
+                seq.data_ptr(),
+                source.data_ptr(),
+                pages.data_ptr(),
+                indices.data_ptr(),
+                lengths.data_ptr(),
+            )
+            last = state.decode_selected_keys
+            if (
+                not self.role.is_kv_source
+                and not self.role.is_index_source
+                and last is not None
+                and last[0] + 1 == self.role.layer_idx
+                and last[1] == key
+            ):
+                previous = last[2]
+        operator_metadata = metadata.attention if ratio else swa
+        wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(operator_metadata.smla_metadata))
+        logger.info_once("Capturing paged decode attention with %d rows and compression ratio %d", tokens, ratio)
+        result, created = torch.ops._C_ascend.paged_decode_attention(
+            q,
+            cache,
+            attn.attn_sink,
+            seq,
+            swa.block_table[:1],
+            source,
+            pages,
+            ratio,
+            indices,
+            lengths,
+            cos,
+            sin,
+            attn.decode_inverse_table,
+            previous,
+        )
+        if ratio and not dense:
+            state.decode_selected_keys = (self.role.layer_idx, key, previous if previous is not None else created)
+        return result
+
     def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
@@ -990,18 +1126,27 @@ class AscendDSAV41Impl:
         )
         return output
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(
+        self,
+        attn,
+        positions,
+        hidden_states,
+        output: torch.Tensor | None = None,
+        *,
+        projected_qkv=None,
+        defer_reduction=False,
+    ):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
-        if output is None:
+        forward_context = get_forward_context()
+        if output is None and (not defer_reduction or forward_context.attn_metadata is None):
             shard_size = getattr(attn, "output_token_shard_size", 1)
             if shard_size > 1:
                 num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
                 output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
             else:
                 output = torch.empty_like(hidden_states)
-        forward_context = get_forward_context()
         if forward_context.attn_metadata is None:
             projector = attn.dsa_attn.dsa_attn.impl
             output.zero_()
@@ -1022,23 +1167,39 @@ class AscendDSAV41Impl:
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        q, prepared_indexer = self._prepare_inputs_and_caches(
-            attn, hidden_states, metadata, forward_context.attn_metadata
-        )
+        if projected_qkv is not None:
+            q, prepared_indexer = self._preprocess(attn, hidden_states, metadata, metadata, projected_qkv=projected_qkv)
+        else:
+            q, prepared_indexer = self._prepare_inputs_and_caches(
+                attn, hidden_states, metadata, forward_context.attn_metadata
+            )
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
             cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
-            compressed_indices = self._select_sparse_indices(
-                attn, positions, metadata, prepared_indexer=prepared_indexer
+            dense = getattr(attn, "decode_full_prefix", False) and torch.npu.is_current_stream_capturing()
+            # Compression and index-key publication still run for subsequent longer steps.
+            compressed_indices = (
+                None
+                if dense
+                else self._select_sparse_indices(attn, positions, metadata, prepared_indexer=prepared_indexer)
             )
-            attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
-            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+            attention_output = AscendDSAV41Impl._paged_decode(self, attn, q, metadata, compressed_indices, cos, sin)
+            if attention_output is None:
+                if dense:
+                    raise RuntimeError("Bounded graph requires paged BF16 attention")
+                attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
+                AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             self._supply_cache_pages(attn, metadata, forward_context)
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        if defer_reduction:
+            logger.info_once("Capturing Wo-B projection and TP8 reduction inside the mHC gate")
+            project = torch.ops._C_ascend.bf16_decode_projection
+            output = project(attention_output.view(6, 4096), attn.decode_output_a, False)
+        else:
+            self._project_output(attn, attention_output, hidden_states, projected=output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 
@@ -1463,6 +1624,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
                     (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
                 )
+                if (layout := kwargs.get("decode_layout")) is not None:
+                    layout.slot(
+                        active_slots,
+                        prepared_slots,
+                        prepared_flat_slots,
+                        req.storage_block_size,
+                        req.compress_ratio if compressed else 1,
+                        skip_ring,
+                    )
                 if (
                     active_slots.device.type == "npu"
                     and self._uses_triton_slot_mapping
@@ -1587,7 +1757,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             req.cache_seq_lens, req.cmp_residual = compressed_lengths
         # Capture the indexer path even when a dummy C2 decode has no
         # completed compression group. Device cache lengths remain exact.
-        if full_graph_mode and compressed:
+        if kwargs.get("decode_layout") is not None:
+            # A plan table covers all lengths. The dummy batch and the first
+            # live batch have different CPU bounds, but share this capacity.
+            req.max_cache_seq_len = common.max_seq_len
+        elif full_graph_mode and compressed:
             req.max_cache_seq_len = max(plane_ratio, req.max_cache_seq_len)
         req.max_cache_seq_len //= plane_ratio
 
@@ -1783,6 +1957,19 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 source_cos = source_sin = None
 
             def build_c2_metadata() -> None:
+                if (layout := kwargs.get("decode_layout")) is not None:
+                    layout.rings.append(
+                        (
+                            common.block_table_tensor,
+                            ring_meta,
+                            complete_mask,
+                            source_positions,
+                            full_source_cos,
+                            full_source_sin,
+                            source_cos,
+                            source_sin,
+                        )
+                    )
                 if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
                     build_c2_ring_metadata(
                         common.query_start_loc,
@@ -2039,7 +2226,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 if req.num_actual_tokens == 0:
                     self._smla_metadata.zero_()
                     return
-                value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+                op = torch.ops._C_ascend.npu_sparse_flash_mla_metadata
+                if (layout := kwargs.get("decode_layout")) is not None:
+                    op = layout.plan(op, self._smla_metadata)
+                value = op(
                     n_local_heads,
                     1,
                     head_dim,
@@ -2196,7 +2386,10 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             else:
 
                 def build_qli_metadata() -> None:
-                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                    op = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata
+                    if (layout := kwargs.get("decode_layout")) is not None:
+                        op = layout.plan(op, self._qli_metadata)
+                    value = op(
                         self._cached_text_config_int(text_config, "index_n_heads"),
                         1,
                         self._cached_text_config_int(text_config, "index_head_dim"),

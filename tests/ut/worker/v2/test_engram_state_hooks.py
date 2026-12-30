@@ -316,7 +316,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
         with pytest.raises(RuntimeError, match=failure):
             manager.run_fullgraph(desc)
     assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
-    metadata.finish_replay.assert_called_once_with()
+    metadata.finish_replay.assert_called_once_with(failed=failure is not None)
     assert not is_forward_context_available()
 
 

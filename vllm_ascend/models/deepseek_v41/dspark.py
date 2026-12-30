@@ -31,12 +31,14 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -47,6 +49,8 @@ from vllm_ascend.models.deepseek_v4.dspark import (
     _duplicate_context_wkv_weights,
     _init_draft_attention,
 )
+from vllm_ascend.models.deepseek_v41.decode_moe import prepare_decode_moe
+from vllm_ascend.models.deepseek_v41.input_projections import prepare_decode_qkv
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
     DecoderMHCState,
@@ -77,6 +81,41 @@ def _apply_dsv4_rope(
     if inverse:
         sin_t = -sin_t
     return rotary_emb(x, cos_t, sin_t)
+
+
+def _try_store_draft_swa(kv, slots, attn, rope) -> bool:
+    """Fuse linear slot addressing and rotary stores for small A2 draft batches."""
+    if (
+        not HAS_TRITON
+        or kv.device.type != "npu"
+        or not 0 < kv.shape[0] < 48  # Keep the native norm for small rows, as in target decode.
+        or slots.ndim != 1
+        or not get_current_hardware_profile().supports(HardwareCapability.DSV41_SWA_CACHE_FUSION)
+        or attn.packed_cache_ops is not None
+        or getattr(attn.kv_norm, "bias_loaded", False)
+    ):
+        return False
+
+    cache = attn.dsa_attn.swa_cache_layer
+    # The linear writer derives the page size from the physical cache view.
+    if cache.kv_cache.ndim != 4 or cache.block_size != cache.kv_cache.shape[1]:
+        return False
+
+    from vllm_ascend.ops.triton.dsv41_swa_cache import dsv41_rmsnorm_rope_cache
+
+    name = attn.rotary_emb.layername
+    cos, sin = rope
+    return dsv41_rmsnorm_rope_cache(
+        kv,
+        attn.kv_norm.weight,
+        cos[name],
+        sin[name],
+        cache.kv_cache,
+        slots,
+        attn.kv_norm.variance_epsilon,
+        attn.nope_head_dim,
+        rowwise=True,
+    )
 
 
 def _get_dspark_num_mtp_layers(config: PretrainedConfig) -> int:
@@ -417,6 +456,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             if rope is None:
                 rope_layers = [entry.self_attn.rotary_emb.layername for entry in self.layers.values()]
                 rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
+            if _try_store_draft_swa(kv, layer_context_slot_mapping, attn, rope):
+                continue
             shared_kv = self._project_shared_kv(kv, context_positions, attn, rope=rope)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 
@@ -585,6 +626,10 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             context_positions,
             context_slot_mapping,
         )
+
+    def process_weights_after_loading(self) -> None:
+        prepare_decode_qkv(self.model.layers.values())
+        prepare_decode_moe(self.model.layers.values())
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.

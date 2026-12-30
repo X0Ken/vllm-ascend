@@ -246,6 +246,38 @@ class AscendSharedExperts:
             quant_method.process_weights_after_loading = wrapped_process_weights  # type: ignore
 
         self._setup_megamoe_shared_fusion()
+        if (
+            self.hidden_size == 5120
+            and not self.multistream_overlap
+            and self.situ_activation is None
+            and hasattr(torch.ops._C_ascend, "shared_expert_up")
+            and get_current_hardware_profile().supports(HardwareCapability.W8A8_SHARED_EXPERT_DECODE)
+        ):
+            self._prepare_decode_weight(self.layer.gate_up_proj, (5120, 576), 32)
+            self._prepare_decode_weight(self.layer.down_proj, (288, 5120), 256)
+
+    @staticmethod
+    def _prepare_decode_weight(linear: torch.nn.Module, shape: tuple[int, int], width: int) -> None:
+        """Pack K32 tiles after quantization, retaining the original weight for prefill."""
+        method = getattr(linear, "quant_method", None)
+        original = getattr(method, "process_weights_after_loading", None)
+        if original is None:
+            return
+
+        @wraps(original)
+        def pack_after_loading(layer, *args, **kwargs):
+            result = original(layer, *args, **kwargs)
+            if layer is linear:
+                weight = layer.weight
+                packed = None
+                if weight.device.type == "npu" and weight.dtype == torch.int8 and weight.shape == shape:
+                    k, n = shape
+                    dense_weight = torch_npu.npu_format_cast(weight, 2)
+                    packed = dense_weight.view(k // 32, 32, n // width, width).permute(2, 0, 3, 1).contiguous()
+                layer.register_buffer("shared_decode_weight", packed, persistent=False)
+            return result
+
+        method.process_weights_after_loading = pack_after_loading
 
     def _setup_megamoe_shared_fusion(self) -> None:
         """Fuse the shared expert into the MegaMoe operator when supported.
@@ -1174,14 +1206,18 @@ class AscendSharedExperts:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
-                gate_up = torch_npu.npu_quant_matmul(
-                    quantized_x,
-                    self.layer.gate_up_proj.weight,
-                    self.layer.gate_up_proj.weight_scale,
-                    pertoken_scale=None,
-                    bias=None,
-                    output_dtype=torch.int32,
-                )
+                packed = getattr(self.layer.gate_up_proj, "shared_decode_weight", None)
+                if packed is not None and quantized_x.shape[0] in (5, 6) and quantized_x.is_contiguous():
+                    gate_up = torch.ops._C_ascend.shared_expert_up(quantized_x, packed)
+                else:
+                    gate_up = torch_npu.npu_quant_matmul(
+                        quantized_x,
+                        self.layer.gate_up_proj.weight,
+                        self.layer.gate_up_proj.weight_scale,
+                        pertoken_scale=None,
+                        bias=None,
+                        output_dtype=torch.int32,
+                    )
             elif path is SharedExpertMLPPath.A8_MXFP_FUSED:
                 # W4A8MXFP only: MXFP8 activations with MXFP4 weights.
                 # W8A8MXFP remains on the registered linear-wrapper path.
@@ -1256,14 +1292,29 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        shared_out = torch_npu.npu_quant_matmul(
-            quantized_x,
-            self.layer.down_proj.weight,
-            self.layer.down_proj.weight_scale,
-            pertoken_scale=swiglu_out_scale,
-            bias=None,
-            output_dtype=submitted_gate_up.hidden_states.dtype,
-        )
+        packed = getattr(self.layer.down_proj, "shared_decode_weight", None)
+        if (
+            packed is not None
+            and quantized_x.shape[0] in (5, 6)
+            and submitted_gate_up.hidden_states.dtype == torch.bfloat16
+            and self.layer.down_proj.weight_scale.dtype == torch.bfloat16
+            and self.layer.down_proj.weight_scale.is_contiguous()
+            and swiglu_out_scale.dtype == torch.float32
+            and swiglu_out_scale.is_contiguous()
+            and quantized_x.is_contiguous()
+        ):
+            shared_out = torch.ops._C_ascend.shared_expert_down(
+                quantized_x, packed, self.layer.down_proj.weight_scale, swiglu_out_scale
+            )
+        else:
+            shared_out = torch_npu.npu_quant_matmul(
+                quantized_x,
+                self.layer.down_proj.weight,
+                self.layer.down_proj.weight_scale,
+                pertoken_scale=swiglu_out_scale,
+                bias=None,
+                output_dtype=submitted_gate_up.hidden_states.dtype,
+            )
         return self._apply_output_gate(
             submitted_gate_up.hidden_states,
             shared_out,

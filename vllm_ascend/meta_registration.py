@@ -79,3 +79,94 @@ def sgmv_expand_meta(
 if get_current_hardware_profile().supports(HardwareCapability.BGMV_SGMV_META_REGISTRATION):
     register_meta_if_necessary("_C_ascend", "bgmv_expand", bgmv_expand_meta)
     register_meta_if_necessary("_C_ascend", "sgmv_expand", sgmv_expand_meta)
+
+
+def shared_expert_up_meta(input, packed):
+    return input.new_empty((input.shape[0], 576), dtype=torch.int32)
+
+
+def shared_expert_down_meta(act, packed, ws, xs):
+    return act.new_empty((act.shape[0], 5120), dtype=torch.bfloat16)
+
+
+def dsv41_qkv_norm_meta(ab, q_gamma, k_gamma, c, s, lut, cache, xy):
+    rows = ab.shape[0]
+    return (
+        ab.new_empty((rows, 1280)),
+        ab.new_empty((rows, 1280), dtype=torch.int8),
+        ab.new_empty((rows,), dtype=torch.float32),
+    )
+
+
+def dsv41_query_rope_meta(qi, qs, weights, scales, c, s, lut):
+    return qi.new_empty((qi.shape[0], 8, 512), dtype=torch.bfloat16)
+
+
+register_meta_if_necessary("_C_ascend", "shared_expert_up", shared_expert_up_meta)
+register_meta_if_necessary("_C_ascend", "shared_expert_down", shared_expert_down_meta)
+register_meta_if_necessary("_C_ascend", "dsv41_qkv_norm", dsv41_qkv_norm_meta)
+register_meta_if_necessary("_C_ascend", "dsv41_query_rope", dsv41_query_rope_meta)
+
+
+def ep8_up_meta(x, ids, w, sc, bias, first):
+    routes = ids.numel()
+    return (
+        x.new_empty((routes, 2304), dtype=torch.int8),
+        x.new_empty((routes,), dtype=torch.float32),
+        ids.new_empty((routes,)),
+        ids.new_empty((routes,)),
+    )
+
+
+def ep8_down_meta(mid, tags, w, sc):
+    return mid.new_empty((2 * mid.shape[0], 5120), dtype=torch.float16)
+
+
+def ep8_combine_meta(raw, bias, scales, idx, tags, weights, shared):
+    return torch.empty_like(shared)
+
+
+def bf16_decode_projection_meta(input, packed, down):
+    return input.new_empty((input.shape[0], 5120 if down else 1024))
+
+
+register_meta_if_necessary("_C_ascend", "bf16_decode_projection", bf16_decode_projection_meta)
+
+
+def paged_decode_attention_meta(
+    q, kv, sink, seq, pages, cmp, cmp_pages, ratio, indices, lengths, cos=None, sin=None, lut=None, previous=None
+):
+    keys = q.new_empty((6, 512, 512)) if indices is not None and previous is None else None
+    return torch.empty_like(q), keys
+
+
+register_meta_if_necessary("_C_ascend", "paged_decode_attention", paged_decode_attention_meta)
+
+
+def ep8_wave_meta(mid, tags, w, sc, bias, sm, idx, scores, shared):
+    return torch.empty_like(shared)
+
+
+def mhc_project_meta(input, packed, weight_scale, window=None):
+    outputs = [torch.empty_like(input[i]) for i in (1, 0, 3, 4, 2)]
+    x = input[0]
+    if weight_scale is None:
+        if window is not None:
+            outputs[1] = x.new_empty((x.shape[0], 5120))
+        outputs.append(x.new_empty((x.shape[0], packed.shape[0] * 32), dtype=torch.float32))
+    else:
+        outputs.extend(
+            (
+                torch.empty_like(x, dtype=torch.int8),
+                x.new_empty((x.shape[0],), dtype=torch.float32),
+                x.new_empty((x.shape[0], 1792)),
+            )
+        )
+    return outputs
+
+
+register_meta_if_necessary("_C_ascend", "ep8_up", ep8_up_meta)
+register_meta_if_necessary("_C_ascend", "ep8_down", ep8_down_meta)
+register_meta_if_necessary("_C_ascend", "ep8_combine", ep8_combine_meta)
+register_meta_if_necessary("_C_ascend", "ep8_wave", ep8_wave_meta)
+register_meta_if_necessary("_C_ascend", "mhc_project", mhc_project_meta)

@@ -38,6 +38,12 @@ class RopeDataProxy:
         self._data = data_map
         self.idx = 0 if is_cos else 1
 
+    def default_decode_tables(self):
+        """Pair each default group's full tables with the active replay views."""
+        for key, groups in self._data.items():
+            if "default" in groups:
+                yield (*_ROPE_STATE.full_rope_cache[key], *groups["default"])
+
     def pad_to(self, target_len: int, dim: int = 0) -> "RopeDataProxy":
         """
         Return a new proxy whose underlying tensors are padded to ``target_len`` along ``dim``.

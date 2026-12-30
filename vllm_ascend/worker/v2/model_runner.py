@@ -709,6 +709,12 @@ class NPUModelRunner(GPUModelRunner):
             cow_page_views.clear()
 
         model = getattr(self, "model", None)
+        # Release model-owned peer mappings while the TP process group is live.
+        if model is not None:
+            for module in model.modules():
+                close_decode = getattr(module, "close_decode_resources", None)
+                if callable(close_decode):
+                    close_decode()
         # Include private/shared UVA owners, which have no MemFabric client.
         shared_embeddings = list(getattr(self, "_shared_engram_shutdown_pending", None) or [])
         if model is not None:
@@ -825,6 +831,10 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
+            # Some input kernels need the final per-layer metadata addresses.
+            warmup = getattr(getattr(self, "model_state", None), "warmup_decode_metadata", None)
+            if warmup is not None:
+                warmup(self)
             self._zero_null_block()
         return size
 
@@ -1382,7 +1392,19 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        prepare_decode = getattr(self.model_state, "prepare_decode_inputs", None)
+        if prepare_decode is not None and self.max_num_reqs == 1:
+            batch = prepare_decode(self, scheduler_output, batch_req_state, batch_desc, num_active_loras)
+            if batch is not None:
+                update_cos_sin(batch.positions)
+                return batch
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def prepare_attn(self, input_batch):
+        prepared = getattr(input_batch, "prepared_cache_inputs", None)
+        if prepared is not None:
+            return prepared
+        return super().prepare_attn(input_batch)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:

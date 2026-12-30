@@ -113,6 +113,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        self._bounded_graphs: dict[int, dict] = {}
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
@@ -134,6 +135,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        original_graphs = self.graphs
         replay_finished = False
         try:
             if metadata is not None:
@@ -155,6 +157,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
+            # A request's optimistic CPU length is safe even when draft rejection
+            # has advanced the device counter by fewer tokens than scheduled.
+            upper = getattr(self.model_runner.model_state, "decode_length_bound", 0)
+            if upper and self._bounded_graphs:
+                for bound, variants in self._bounded_graphs.items():
+                    if upper <= bound and desc in variants:
+                        self.graphs = variants
+                        logger.info_once("Replaying decode graph for at most %d tokens", bound)
+                        break
             if self.graphs[desc].tasks:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
@@ -165,6 +176,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             replay_finished = True
             return result
         finally:
+            self.graphs = original_graphs
             if metadata is not None:
                 metadata.finish_replay(failed=not replay_finished)
 
@@ -208,20 +220,48 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
-                )
+                capture = super().capture
+
+                def capture_graphs():
+                    capture(
+                        model,
+                        model_state,
+                        input_buffers,
+                        intermediate_tensors,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        pcp_manager=pcp_manager,
+                        use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                        lora_capture_hook=lora_capture_hook,
+                        progress_bar_desc=progress_bar_desc,
+                        **capture_kwargs,
+                    )
+
+                capture_graphs()
+                self._bounded_graphs = {}
+                variants = getattr(model_state, "decode_capture_bounds", None)
+                if (
+                    variants is not None
+                    and metadata is None
+                    and pcp_manager is None
+                    and getattr(self, "_max_full_descs_to_capture", None) is None
+                    and len(self.graphs) == 1
+                    and not self.use_breakable_cg
+                ):
+                    original = self.graphs
+                    desc = next(iter(original))
+                    for limit in variants(desc):
+                        model_state.set_decode_capture_bound(limit)
+                        try:
+                            self.graphs = {}
+                            capture_graphs()
+                            if self.graphs.keys() != original.keys():
+                                raise RuntimeError("Decode graph descriptor changed during bounded capture")
+                            self._bounded_graphs[limit] = self.graphs
+                        finally:
+                            self.graphs = original
+                            model_state.set_decode_capture_bound(0)
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
                 # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
                 if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():

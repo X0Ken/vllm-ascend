@@ -244,6 +244,13 @@ def _categorical_finalize_kernel(
         other=0,
     )
 
+    # Verification has already written greedy rejections. Only a bonus
+    # needs the block winner. Neither case consumes categorical mass or RNG.
+    if is_greedy:
+        tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, greedy_sampled_token, mask=is_bonus)
+        tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
+        return
+
     # One random value defines one point on the whole vocabulary-mass interval.
     seed = tl.load(seed_ptr + req_state_idx)
     position = tl.load(pos_ptr + resample_token_idx).to(tl.int32)
@@ -389,11 +396,7 @@ def _categorical_finalize_kernel(
             best_max = tl.where(is_better, fb_max, best_max)
             best_token = tl.where(is_better, fb_token, best_token)
         categorical_token = best_token
-    sampled_token = tl.where(is_greedy_bonus, greedy_sampled_token, categorical_token)
-
-    # Greedy rejection already wrote the target argmax in the verification kernel.
-    write_resampled_token = (~is_greedy) | is_bonus
-    tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, sampled_token, mask=write_resampled_token)
+    tl.store(sampled_ptr + req_idx * sampled_stride + resample_idx, categorical_token)
     tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
 
 

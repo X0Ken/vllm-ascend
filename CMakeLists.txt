@@ -59,6 +59,29 @@ set(VLLM_ASCEND_CUSTOM_OP
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
+    if(SOC_VERSION MATCHES "ascend910b.*" AND RUN_MODE STREQUAL "npu")
+        list(APPEND VLLM_ASCEND_CUSTOM_OP
+            # AscendC assigns a default task type per translation unit. The
+            # up projection is Cube-only and the down projection also uses Vector.
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/paged_gather.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/paged_window.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/paged_sparse.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/paged_prefix.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_cross.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/decode_projection.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_dispatch.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_project.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_activate.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_combine.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/ep8_wave.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/mhc_gate.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/mhc_qkv.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/shared_expert_up.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/shared_expert_down.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/dsv41_qkv_norm.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/a2/dsv41_query_rope.cpp
+        )
+    endif()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
@@ -113,6 +136,16 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(SOC_VERSION MATCHES "ascend910b.*" AND RUN_MODE STREQUAL "npu")
+  target_sources(vllm_ascend_C PRIVATE
+    csrc/kernels/a2/paged_binding.cpp
+    csrc/kernels/a2/decode_projection_binding.cpp
+    csrc/kernels/a2/ep8_binding.cpp
+    csrc/kernels/a2/mhc_binding.cpp
+    csrc/kernels/a2/shared_expert_binding.cpp
+    csrc/kernels/a2/dsv41_qkv_binding.cpp
+  )
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
