@@ -622,6 +622,47 @@ class TestMooncakeBackendSetup(unittest.TestCase):
             mock_global_te.get_transfer_engine.return_value = transfer_engine
             return backend._setup_store()
 
+    def test_a2_host_registration_preserves_capacity(self):
+        gib = 1 << 30
+        for total, first, extra in ((4, 4, 0), (8, 8, 0), (17, 1, 2), (64, 8, 7)):
+            with (
+                self.subTest(total=total),
+                patch.object(
+                    mooncake_module, "get_ascend_device_type", return_value=mooncake_module.AscendDeviceType.A2
+                ),
+            ):
+                backend = self._make_backend(
+                    config=_make_mooncake_store_config(global_segment_size=total * gib), use_fabric_mem=False
+                )
+                backend._use_store_independent_te = True
+                store = MagicMock()
+                store.setup.return_value = 0
+                store.allocate_and_mount_segment.return_value = {"ret": 0, "allocated_size": 8 * gib}
+                self.assertIs(self._setup_store(backend, store), store)
+                self.assertEqual(store.setup.call_args.kwargs["global_segment_size"], first * gib)
+                self.assertEqual(
+                    store.allocate_and_mount_segment.call_args_list, [call(8 * gib, "ascend", "*")] * extra
+                )
+                store.close.assert_not_called()
+
+    def test_a2_host_registration_rolls_back_partial_mount(self):
+        backend = self._make_backend(
+            config=_make_mooncake_store_config(global_segment_size=64 << 30), use_fabric_mem=False
+        )
+        backend._use_store_independent_te = True
+        store = MagicMock()
+        store.setup.return_value = 0
+        store.allocate_and_mount_segment.side_effect = [
+            {"ret": 0, "allocated_size": 8 << 30},
+            {"ret": 0, "allocated_size": 4 << 30},
+        ]
+        with (
+            patch.object(mooncake_module, "get_ascend_device_type", return_value=mooncake_module.AscendDeviceType.A2),
+            self.assertRaisesRegex(RuntimeError, "segment 3 of 8"),
+        ):
+            self._setup_store(backend, store)
+        store.close.assert_called_once_with()
+
     def test_independent_store_preference_uses_registered_segment(self):
         for hostname, expected in (("10.0.0.7:50053", "10.0.0.7:50053"), ("", "10.0.0.7"), (None, "10.0.0.7")):
             with self.subTest(hostname=hostname):

@@ -17,6 +17,8 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_DEFAULT,
@@ -40,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
 
+_A2_HOST_MR_BYTES = 8 << 30
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
@@ -611,17 +614,44 @@ class MooncakeBackend(Backend):
                 engine=transfer_engine.get_engine(),
                 **setup_kwargs,
             )
+        # TODO: Remove once Mooncake honors the MR limit for Ascend. A single
+        # 64 GiB host MR can fail in RoCE after the model has loaded on A2.
+        total = self.config.global_segment_size
+        extra = 0
+        if (
+            total > _A2_HOST_MR_BYTES
+            and not self._use_fabric_mem
+            and not self.config.enable_ssd_offload
+            and get_ascend_device_type() == AscendDeviceType.A2
+            and callable(getattr(store, "allocate_and_mount_segment", None))
+        ):
+            # Put any remainder in setup so subsequent mounts are slab aligned.
+            extra = (total - 1) // _A2_HOST_MR_BYTES
         self.local_seg = local_hostname
-        return store.setup(
+        ret = store.setup(
             local_hostname=self.local_seg,
             metadata_server=self.config.metadata_server,
-            global_segment_size=self.config.global_segment_size if self._contribute_memory else 0,
+            global_segment_size=total - extra * _A2_HOST_MR_BYTES,
             local_buffer_size=0,
             protocol=self.config.protocol,
             rdma_devices=self.config.device_name,
             master_server_addr=self.config.master_server_address,
             **setup_kwargs,
         )
+        if ret or not extra:
+            return ret
+        try:
+            for index in range(extra):
+                # The Ascend transport requires the same wildcard location as setup.
+                result = store.allocate_and_mount_segment(_A2_HOST_MR_BYTES, self.config.protocol, "*")
+                if result["ret"] != 0 or result["allocated_size"] != _A2_HOST_MR_BYTES:
+                    raise RuntimeError(f"Mooncake host segment {index + 2} of {extra + 1} failed: {result}")
+        except Exception:
+            # The store owns both initial and dynamically allocated segments.
+            store.close()
+            raise
+        logger.info("Mounted %d bytes of Mooncake host memory across %d segments", total, extra + 1)
+        return ret
 
     @classmethod
     def create_scheduler_client(cls, parallel_config: ParallelConfig):
