@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandsha
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.logger import logger
+from vllm.model_executor.model_loader import weight_utils
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -967,6 +968,13 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        # The target and drafter can share shards. Wait for every reader before
+        # reclaiming clean pages, ahead of KV connector memory registration.
+        # TODO: Drop getattr when all supported vLLM versions expose this option.
+        if getattr(self.vllm_config.load_config, "release_weight_page_cache", False) is True:
+            get_world_group().barrier()
+            weight_utils.release_checkpoint_page_cache()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

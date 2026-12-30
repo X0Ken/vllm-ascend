@@ -24,6 +24,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -31,6 +32,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import get_tp_group, in_the_same_node_as
 from vllm.logger import logger
+from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -713,6 +715,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         root = Path(model_path)
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
+        # These sidecar shards bypass the default loader's checkpoint tracking.
+        config = get_current_vllm_config_or_none()
+        # TODO: Drop getattr when all supported vLLM versions expose this option.
+        if config is not None and getattr(config.load_config, "release_weight_page_cache", False) is True:
+            weight_utils.record_checkpoint_files([str(root / index[k]) for k in (key, scale_key) if k in index])
         with torch.device("cpu"), safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
             source_start = max(start, 0)

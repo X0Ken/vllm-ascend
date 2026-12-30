@@ -1148,6 +1148,28 @@ class TestNPUWorker(TestBase):
                 weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
             )
 
+    @patch.object(worker_module, "shared_expert_tp_enable", return_value=False)
+    @patch.object(worker_module, "has_ec_transfer", return_value=False)
+    def test_checkpoint_release_follows_all_readers(self, _ec, _tp):
+        worker = object.__new__(worker_module.NPUWorker)
+        events = MagicMock()
+        worker.model_runner = events.runner
+        worker.vllm_config = MagicMock()
+        worker.vllm_config.model_config.enable_sleep_mode = False
+        worker.vllm_config.weight_transfer_config = None
+        worker.worker_sentinel = None
+        with (
+            patch.object(worker_module, "get_world_group", return_value=events.world),
+            patch.object(worker_module.weight_utils, "release_checkpoint_page_cache", events.release, create=True),
+        ):
+            worker.vllm_config.load_config.release_weight_page_cache = False
+            worker.load_model()
+            assert events.mock_calls == [call.runner.load_model()]
+            events.reset_mock()
+            worker.vllm_config.load_config.release_weight_page_cache = True
+            worker.load_model()
+            assert events.mock_calls == [call.runner.load_model(), call.world.barrier(), call.release()]
+
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
         """Joining prewarm threads belongs to the shared model load, not the worker."""
@@ -1215,6 +1237,7 @@ class TestNPUWorker(TestBase):
                     patch("vllm_ascend.worker.worker.freeze_gc_heap"),
                 ):
                     worker = NPUWorker()
+                    worker._static_kernel_runtime_initialized = False
                     worker.model_runner = MagicMock()
                     # Warmup would add one logger.info; this test counts them.
                     worker.model_runner.supports_v2_triton_warmup.return_value = False
@@ -1277,6 +1300,7 @@ class TestNPUWorker(TestBase):
             mock_get_hardware_profile.return_value.supports.return_value = False
 
             worker = NPUWorker()
+            worker._static_kernel_runtime_initialized = False
             worker.model_runner = MagicMock()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory

@@ -17,6 +17,7 @@ from safetensors.torch import save_file
 from vllm.config import ParallelConfig
 
 from vllm_ascend.ascend_config import AscendConfig, EngramOffloadConfig, SparseKVOffloadConfig
+from vllm_ascend.models.deepseek_v41.engram import embedding
 from vllm_ascend.models.deepseek_v41.engram.embedding import AscendParallelEngramEmbedding
 from vllm_ascend.models.deepseek_v41.engram.offload import EngramOffloadPool, make_offload_tables
 
@@ -179,7 +180,15 @@ def test_checkpoint_ownership_is_independent_of_head_partition(monkeypatch, tmp_
     weight, scale = pool.weights(0)
     table.weight = torch.nn.Parameter(weight, requires_grad=False)
     table.weight_scale_inv = torch.nn.Parameter(scale, requires_grad=False)
+    record = Mock()
+    config = SimpleNamespace(load_config=SimpleNamespace(release_weight_page_cache=True))
+    monkeypatch.setattr(embedding, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(embedding.weight_utils, "record_checkpoint_files", record, raising=False)
     table.load_checkpoint(tmp_path, key, chunk_rows=3)
+    if owner is None:
+        record.assert_not_called()
+    else:
+        assert set(record.call_args.args[0]) == {str(tmp_path / "weights.safetensors")}
     finish_load.assert_called_once_with(0, None)
     start, end = pool.owner_range(0)
     torch.testing.assert_close(table.weight, codes[start:end])
