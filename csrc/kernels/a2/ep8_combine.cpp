@@ -150,22 +150,23 @@ __aicore__ inline void small(const LocalTensor<V>& x, const GlobalTensor<V>& src
   DataCopyPad(x, src, p, pad);
 }
 }  // namespace
-extern "C" __global__ __aicore__ void ep8_sum(GM_ADDR raw, GM_ADDR bias, GM_ADDR scales, GM_ADDR idx, GM_ADDR tags,
-                                              GM_ADDR scores, GM_ADDR result, GM_ADDR shared) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  constexpr int T = 5, K = 3, Split = 5;
+template <int K>
+__aicore__ inline void combineRows(GM_ADDR raw, GM_ADDR bias, GM_ADDR scales, GM_ADDR idx, GM_ADDR tags, GM_ADDR scores,
+                                   GM_ADDR result, GM_ADDR shared, int T) {
+  constexpr int Split = 5;
   constexpr bool Merge = true;
   TPipe pipe;
-  constexpr int D = H / Split, N = T * K, L = K * D;
-  constexpr int E = T == 6 ? 48 : 16;
+  constexpr int D = H / Split, L = K * D;
+  const int N = T * K;
+  constexpr int E = K == 6 ? 48 : 16;
   static_assert(D % 64 == 0 && L <= 7680);
   int id = GetBlockIdx(), t = id / Split, off = id % Split * D;
   auto rows = tile<int32_t>(0, 8);
   auto p = tile<float>(32, 8);
   auto rounded = tile<bfloat16_t>(64, 16);
   auto weights = tile<float>(96, 8);
-  auto info = tile<uint32_t>(128, 40);
-  auto sm = tile<float>(320, 40);
+  auto info = tile<uint32_t>(131072, 576);
+  auto sm = tile<float>(135168, 576);
   auto a = tile<half>(512, 2 * L);
   auto b = tile<float>(512 + 4 * L, L);
   auto v = tile<float>(512 + 8 * L, 2 * L);
@@ -244,7 +245,15 @@ extern "C" __global__ __aicore__ void ep8_sum(GM_ADDR raw, GM_ADDR bias, GM_ADDR
   sync_ep<HardEvent::V_MTE3>();
   DataCopy(gm<bfloat16_t>(result)[t * H + off], bf, D);
 }
+extern "C" __global__ __aicore__ void ep8_sum(GM_ADDR raw, GM_ADDR bias, GM_ADDR scales, GM_ADDR idx, GM_ADDR tags,
+                                              GM_ADDR scores, GM_ADDR result, GM_ADDR shared, int rows, int topk) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  if (topk == 6)
+    combineRows<6>(raw, bias, scales, idx, tags, scores, result, shared, rows);
+  else
+    combineRows<3>(raw, bias, scales, idx, tags, scores, result, shared, rows);
+}
 extern "C" void launch_ep8_sum(void* stream, uint8_t* raw, uint8_t* bias, uint8_t* sm, uint8_t* idx, uint8_t* tags,
-                               uint8_t* p, uint8_t* result, uint8_t* shared) {
-  ep8_sum<<<25, nullptr, stream>>>(raw, bias, sm, idx, tags, p, result, shared);
+                               uint8_t* p, uint8_t* result, uint8_t* shared, uint32_t rows, uint32_t topk) {
+  ep8_sum<<<rows * 5, nullptr, stream>>>(raw, bias, sm, idx, tags, p, result, shared, rows, topk);
 }

@@ -112,14 +112,13 @@ def _prepare_output_projection(attn, rows):
 
 
 def prepare_decode_moe(layers):
-    """Pack gate and Q-A/KV weights once for the single-request verification graph."""
+    """Pack weights for the T6/T5 graphs even when the server also captures larger batches."""
     if not hasattr(torch.ops._C_ascend, "ep8_wave"):
         return
     config = get_current_vllm_config()
     spec = config.speculative_config
     if (
-        config.scheduler_config.max_num_seqs != 1
-        or spec is None
+        spec is None
         or spec.method != "dspark"
         or spec.num_speculative_tokens != 5
         or config.lora_config is not None
@@ -193,8 +192,8 @@ def _prepare_engram_shards(layers, group, rank):
         stripe = dense_weight.view(20, 8, 160, 6144)[:, rank]
         shard = torch.nn.functional.pad(stripe, (0, 0, 0, 32)).view(3840, 6144)
         generator = torch.Generator(device=weight.device).manual_seed(8320)
-        for scale in (1.0, 0.015625, 8.0):
-            x = torch.randn((6, 6144), device=weight.device, generator=generator).bfloat16() * scale
+        for rows, scale in ((6, 1.0), (6, 0.015625), (6, 8.0), (48, 1.0), (96, 1.0)):
+            x = torch.randn((rows, 6144), device=weight.device, generator=generator).bfloat16() * scale
             if not torch.equal(engram._project_decode_rows(x, shard), projection(x)):
                 status.zero_()
         dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
@@ -272,9 +271,17 @@ def release_tp_window(layers):
         del layer.decode_reduce_output
 
 
-def can_run_decode_moe(layer, x):
+def can_run_decode_moe(layer, x, *, batched=False):
+    width = getattr(layer, "decode_rows", None)
+    if batched:
+        # Above eight requests the standard grouped matmul amortizes
+        # dispatch better than the small-row EP8 projection on A2.
+        if not width or not width < x.shape[0] <= 8 * width or x.shape[0] % width:
+            return False
+    elif width != x.shape[0]:
+        return False
     return (
-        getattr(layer, "decode_rows", None) == x.shape[0]
+        x.ndim == 2
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and torch.npu.is_current_stream_capturing()
@@ -309,13 +316,16 @@ def decode_experts(runner, x, logits, input_ids, *, boundary=None):
         x, _aligned(ids.int()), expert.w13_weight, expert.w13_weight_scale, expert.w13_scale_bias, first
     )
     args = (mid, tags, expert.w2_weight, expert.w2_weight_scale)
-    if x.shape[0] == 6:
+    # The two-wave schedule waits for shared experts before starting W2.
+    # Wider batches benefit from overlapping the full W2 with shared work.
+    if expert.moe_config.num_local_experts == 48 and x.shape[0] <= 12:
         parent.wait_stream(stream)
         if boundary is not None:
-            logger.info_once("Capturing W2, HCCS reduction and next-layer Q-A/KV in one kernel")
+            logger.info_once("Capturing W2, HCCS reduction and next-layer Q-A/KV for %d rows", x.shape[0])
             inputs, packed, weight_scale, window = boundary
             inputs.extend((*args, expert.w2_scale_bias, scales, idx, scores, shared))
             return torch.ops._C_ascend.mhc_project(inputs, packed, weight_scale, window)
+        logger.info_once("Capturing overlapped EP8 W2 and combine for %d rows", x.shape[0])
         output = torch.ops._C_ascend.ep8_wave(*args, expert.w2_scale_bias, scales, idx, scores, shared)
     else:
         raw = torch.ops._C_ascend.ep8_down(*args)

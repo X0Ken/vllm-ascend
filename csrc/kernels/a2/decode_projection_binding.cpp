@@ -134,7 +134,7 @@ at::Tensor project(const at::Tensor& input, const at::Tensor& packed, bool down)
   TORCH_CHECK(input.dim() == 2 && packed.dim() == 1);
   const auto t = input.size(0);
   const int64_t k = down ? 1024 : 4096, n = down ? 5120 : 1024;
-  TORCH_CHECK((t == 5 || t == 6) && input.size(1) == k && packed.numel() == k * n);
+  TORCH_CHECK((t >= 5 && t <= 96) && input.size(1) == k && packed.numel() == k * n);
   TORCH_CHECK(input.device() == packed.device());
   for (const auto& x : {input, packed}) {
     TORCH_CHECK(x.is_contiguous() && x.scalar_type() == at::kBFloat16);

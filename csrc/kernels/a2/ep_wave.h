@@ -266,15 +266,18 @@ struct Data {
     SetFlag<HardEvent::FIX_MTE2>(side);
   }
 
-  __aicore__ inline void range(unsigned first, unsigned count) {
+  __aicore__ inline void range(unsigned first, unsigned count, unsigned routes) {
     unsigned cursor = GetBlockIdx(), start = 0;
-    while (start < 36) {
+    while (start < routes) {
       unsigned entry = info.GetValue(start), eid = entry >> 8, size = entry & 255u;
-      if (eid >= 48 || !size || start + size > 36) break;
+      if (eid >= 48 || !size || start + size > routes) break;
       for (unsigned r = 0; r < size; r += 8) {
         unsigned m = 2 * ((size - r < 8) ? size - r : 8);
         while (cursor < count) {
-          product<2304, 5120, 256, 576, 192>(2 * (start + r), m, eid, (first + cursor) * 256, 6);
+          if (routes > 36)
+            product<2304, 5120, 256, 1152, 192>(2 * (start + r), m, eid, (first + cursor) * 256, 0);
+          else
+            product<2304, 5120, 256, 576, 192>(2 * (start + r), m, eid, (first + cursor) * 256, 6);
           cursor += 20;
         }
         cursor -= count;
@@ -286,19 +289,20 @@ struct Data {
 // A local producer must have finished FIX on all participating cubes before
 // a consumer can read a 1024-column tile spanning multiple 256-column blocks.
 // Drain the pipeline before every mixed-core rendezvous.
-__aicore__ inline void project_ep(GM_ADDR mid, GM_ADDR tags, GM_ADDR wt, GM_ADDR sc, GM_ADDR raw, int split) {
+__aicore__ inline void project_ep(GM_ADDR mid, GM_ADDR tags, GM_ADDR wt, GM_ADDR sc, GM_ADDR raw, int split,
+                                  unsigned routes = 36) {
   TPipe pipe;
   Data data;
   data.init(pipe, mid, tags, wt, sc, raw);
   if (split) {
-    data.range(0, split);
+    data.range(0, split, routes);
     data.end();
     PipeBarrier<PIPE_ALL>();
     SyncAll<false>();
     data.begin();
-    data.range(split, 20 - split);
+    data.range(split, 20 - split, routes);
   } else
-    data.range(0, 20);
+    data.range(0, 20, routes);
   data.end();
   PipeBarrier<PIPE_ALL>();
   SyncAll<false>();
@@ -334,8 +338,9 @@ __aicore__ inline void small(const LocalTensor<V>& x, const GlobalTensor<V>& src
 }
 template <int T, int K, int Split, bool Merge>
 __aicore__ inline void ep_sum(GM_ADDR raw, GM_ADDR bias, GM_ADDR scales, GM_ADDR idx, GM_ADDR tags, GM_ADDR scores,
-                              GM_ADDR result, GM_ADDR shared, int id, bool audit) {
-  constexpr int D = H / Split, N = T * K, L = K * D;
+                              GM_ADDR result, GM_ADDR shared, int id, bool audit, int routes = T * K) {
+  constexpr int D = H / Split, L = K * D;
+  const int N = routes;
   constexpr int E = T == 6 ? 48 : 16;
   static_assert(D % 64 == 0 && L <= 7680);
   int t = id / Split, off = id % Split * D;
@@ -343,8 +348,8 @@ __aicore__ inline void ep_sum(GM_ADDR raw, GM_ADDR bias, GM_ADDR scales, GM_ADDR
   auto p = tile<float>(32, 8);
   auto rounded = tile<bfloat16_t>(64, 16);
   auto weights = tile<float>(96, 8);
-  auto info = tile<uint32_t>(128, 40);
-  auto sm = tile<float>(320, 40);
+  auto info = tile<uint32_t>(131072, 576);
+  auto sm = tile<float>(135168, 576);
   auto a = tile<half>(512, 2 * L);
   auto b = tile<float>(512 + 4 * L, L);
   auto v = tile<float>(512 + 8 * L, 2 * L);

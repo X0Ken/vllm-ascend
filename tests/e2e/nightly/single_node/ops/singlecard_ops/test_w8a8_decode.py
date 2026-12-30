@@ -29,7 +29,7 @@ def _linear(k, n):
     return layer
 
 
-@pytest.mark.parametrize("rows", [5, 6])
+@pytest.mark.parametrize("rows", [5, 6, 12, 48, 80, 96])
 @torch.inference_mode()
 def test_shared_expert_projections(rows):
     for k, n, width in ((5120, 576, 32), (288, 5120, 256)):
@@ -49,7 +49,7 @@ def test_shared_expert_projections(rows):
         assert "shared_decode_weight" not in layer.state_dict()
 
 
-@pytest.mark.parametrize("rows,slot_dtype", [(5, torch.int32), (6, torch.int64)])
+@pytest.mark.parametrize("rows,slot_dtype", [(5, torch.int32), (6, torch.int64), (48, torch.int32), (96, torch.int64)])
 @torch.inference_mode()
 def test_decode_qkv(rows, slot_dtype):
     attn = torch.nn.Module()
@@ -59,7 +59,7 @@ def test_decode_qkv(rows, slot_dtype):
     for name, size in (("q_norm", 1280), ("kv_norm", 512)):
         weight = torch.ones(size, device="npu", dtype=torch.bfloat16)
         setattr(attn, name, SimpleNamespace(weight=weight, variance_epsilon=1e-20))
-    cache = torch.zeros(2, 16, 1, 512, dtype=torch.bfloat16, device="npu")[:, :8]
+    cache = torch.zeros(2, 128, 1, 512, dtype=torch.bfloat16, device="npu")[:, :rows]
     attn.dsa_attn = SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache))
     prepare_decode_qkv([SimpleNamespace(self_attn=attn)])
     slots = torch.tensor([[1, i] for i in range(rows - 1)] + [[-1, -1]], dtype=slot_dtype, device="npu")
@@ -134,3 +134,107 @@ def test_decode_prefix_matches_visible_sparse_keys(ratio):
     assert keys is not None and created is None
     assert torch.equal(sparse, reused)
     assert torch.equal(dense, sparse)
+
+
+@pytest.mark.parametrize("batch,width,ratio", [(2, 5, 0), (8, 6, 0), (8, 6, 1), (16, 6, 2)])
+@torch.inference_mode()
+def test_paged_decode_request_isolation(batch, width, ratio):
+    """Compare a 100K batch with independent launches using different physical pages."""
+    tokens = batch * width
+    op = torch.ops._C_ascend.paged_decode_attention
+    q = torch.randn((tokens, 8, 512), device="npu", dtype=torch.bfloat16)
+    kv = torch.randn((32, 128, 1, 512), device="npu", dtype=q.dtype)
+    compressed = torch.randn((32, 128 // ratio, 1, 512), device="npu", dtype=q.dtype) if ratio else None
+    pages = torch.randint(0, 32, (batch, 832), device="npu", dtype=torch.int32)
+    seq = torch.arange(102400, 102400 + batch, device="npu", dtype=torch.int32)
+    cos = torch.randn((tokens, 64), device="npu")
+    sin = torch.randn_like(cos)
+    idx = torch.arange(64, dtype=torch.int32)
+    table = torch.cat([4 * (idx ^ 1), (1 - 2 * (idx % 2)).float().view(torch.int32)]).npu()
+    sink = torch.zeros(8, device="npu")
+    ids = torch.randint(0, 102390 // max(1, ratio), (tokens, 512), device="npu", dtype=torch.int32)
+    lengths = torch.randint(480, 513, (tokens,), device="npu", dtype=torch.int32)
+
+    def run(first, stop):
+        rows = slice(first * width, stop * width)
+        blocks = pages[first:stop]
+        return op(
+            q[rows],
+            kv,
+            sink,
+            seq[first:stop],
+            blocks,
+            compressed,
+            blocks if ratio else None,
+            ratio,
+            ids[rows] if ratio else None,
+            lengths[rows] if ratio else None,
+            cos[rows],
+            sin[rows],
+            table,
+        )[0]
+
+    expected = torch.cat([run(i, i + 1) for i in range(batch)])
+    torch.testing.assert_close(run(0, batch), expected, atol=0, rtol=0)
+
+
+@pytest.fixture
+def enable_ep8_nz():
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    torch.npu.config.allow_internal_format = True
+    try:
+        yield
+    finally:
+        torch.npu.config.allow_internal_format = previous
+
+
+@pytest.mark.parametrize("rows,experts,topk", [(5, 16, 3), (6, 48, 6), (48, 48, 6), (80, 16, 3), (96, 48, 6)])
+@torch.inference_mode()
+def test_ep8_stable_routes(rows, experts, topk, enable_ep8_nz):
+    """Check expert-major ranks, remote sentinels and large, skewed groups."""
+    first = 3 * experts
+    x = torch.randn(rows, 5120, dtype=torch.bfloat16, device="npu")
+    weight = torch_npu.npu_format_cast(torch.zeros(experts, 5120, 576, dtype=torch.int32, device="npu"), 29)
+    scales = torch.zeros(experts, 4608, dtype=torch.int64, device="npu")
+    bias = torch.ones(experts, 4608, dtype=torch.float32, device="npu")
+    ids = torch.randint(0, 8 * experts, (rows, topk), dtype=torch.int32)
+    ids[:, 0] = first + 1
+    ids[:, 1] = first - 1
+    for routes in (ids, ids % experts, ids % experts + first):
+        _, _, index, tags = torch.ops._C_ascend.ep8_up(x, routes.npu(), weight, scales, bias, first)
+        local = routes.flatten() - first
+        selected = ((local >= 0) & (local < experts)).nonzero().flatten()
+        order = selected[local[selected].argsort(stable=True)]
+        expected = torch.full_like(local, -1)
+        expected[order] = torch.arange(len(order), dtype=torch.int32)
+        assert torch.equal(index.cpu(), expected)
+        counts = torch.bincount(local[order], minlength=experts)
+        expected_tags = torch.full_like(local, -1)
+        expected_tags[: len(order)] = (local[order] << 8) | counts[local[order]].int()
+        assert torch.equal(tags.cpu(), expected_tags)
+
+
+@pytest.mark.parametrize("rows", [6, 12, 48, 96])
+@torch.inference_mode()
+def test_ep8_wave_matches_separate_projection(rows, enable_ep8_nz):
+    """Cover both W2 waves, including partial and repeated eight-row expert tiles."""
+    routes = rows * 6
+    mid = torch.randint(-128, 128, (routes, 2304), device="npu", dtype=torch.int8)
+    weight = torch_npu.npu_format_cast(torch.randint(-256, 256, (48, 2304, 640), device="npu", dtype=torch.int32), 29)
+    scale = torch.full((48, 1, 5120), 1 / 256, dtype=torch.float32).view(torch.int32).long().npu()
+    bias = torch.randn(48, 5120, device="npu")
+    tags = torch.full((routes,), -1, dtype=torch.int32)
+    idx = torch.full_like(tags, -1)
+    for j in range(3):
+        tags[j * rows : (j + 1) * rows] = (j << 8) | rows
+        idx[j::6] = torch.arange(rows) + j * rows
+    idx, tags = idx.npu(), tags.npu()
+    scores = torch.rand(rows, 6, device="npu")
+    sm = torch.rand(routes, device="npu")
+    shared = torch.randn(rows, 5120, dtype=torch.bfloat16, device="npu")
+    ops = torch.ops._C_ascend
+    raw = ops.ep8_down(mid, tags, weight, scale)
+    ref = ops.ep8_combine(raw, bias, sm, idx, tags, scores, shared)
+    actual = ops.ep8_wave(mid, tags, weight, scale, bias, sm, idx, scores, shared)
+    assert torch.isfinite(ref).all()
+    assert torch.equal(actual, ref)

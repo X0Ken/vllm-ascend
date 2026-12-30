@@ -135,7 +135,9 @@ extern "C" __global__ __aicore__ void pagedWindowAttention(GM_ADDR q, GM_ADDR sw
   if ASCEND_IS_AIV
     t = i / 2;
   int r = T == 5 ? -1 : -2;
-  int end = gm<int32_t>(seq).GetValue(0);
+  int request = t / T;
+  table += request * (capacity / Page) * sizeof(int32_t);
+  int end = gm<int32_t>(seq).GetValue(request);
   if (end < T || end > capacity) end = T;
   if ASCEND_IS_AIC
     cube<1, Page>(q, swa, swa, score, prob, pv, end, r, t, table, pages, stride);
@@ -143,7 +145,8 @@ extern "C" __global__ __aicore__ void pagedWindowAttention(GM_ADDR q, GM_ADDR sw
     vector<Rotate, 1>(sink, score, prob, pv, out, end, r, t, i % 2, c, sin, lut, -1, cs, ss);
 }
 
-extern "C" void paged_window(void* stream, int t, int capacity, int pages, int stride, int cs, int ss, uint8_t** a) {
-  pagedWindowAttention<<<t, nullptr, stream>>>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], capacity, pages,
-                                               stride, a[14], a[15], a[16], cs, ss, t);
+extern "C" void paged_window(void* stream, int tokens, int t, int capacity, int pages, int stride, int cs, int ss,
+                             uint8_t** a) {
+  pagedWindowAttention<<<tokens, nullptr, stream>>>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], capacity,
+                                                    pages, stride, a[14], a[15], a[16], cs, ss, t);
 }

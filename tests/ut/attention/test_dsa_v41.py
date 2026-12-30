@@ -701,3 +701,22 @@ def test_can_use_fast_indexer_sort_guards(monkeypatch, case, expected):
         )
         is expected
     )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("offsets", [[0, 4096], [0, 6, 1025, 1536, 4096], [0, 512, 2048, 4096]])
+def test_tp8_prefill_preserves_visible_prefix(offsets, ratio):
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    lengths = torch.arange(len(offsets) - 1, dtype=torch.int32) + 97280 + starts.diff()
+    metadata = SimpleNamespace(
+        query_start_loc_cpu=starts, query_start_loc=starts, seq_lens=lengths, num_reqs=len(lengths)
+    )
+    expected = torch.repeat_interleave(lengths - starts[1:], starts.diff()) + torch.arange(1, 4097)
+    for begin in range(0, 4096, 512):
+        reqs, local, cached, residual = v41_indexer._split_prefill_queries(metadata, begin, begin + 512, ratio)
+        assert local[0] == 0 and local[-1] == 512
+        assert (local.diff() > 0).all()
+        assert cached.shape == lengths[reqs].shape
+        restored = cached * ratio + (residual if ratio == 2 else 0)
+        actual = torch.repeat_interleave(restored - local[1:], local.diff()) + torch.arange(1, 513)
+        torch.testing.assert_close(actual, expected[begin : begin + 512])

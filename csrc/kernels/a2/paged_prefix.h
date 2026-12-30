@@ -251,9 +251,12 @@ __aicore__ inline void attentionBody(GM_ADDR q, GM_ADDR swa, GM_ADDR sink, GM_AD
   int t = i;
   if ASCEND_IS_AIV
     t = i / 2;
-  int total = gm<int32_t>(seq).GetValue(0);
+  // Scratch and rotary rows are global, but each request owns its page table.
+  int request = t / 6;
+  table += request * (capacity / 128) * sizeof(int32_t);
+  int total = gm<int32_t>(seq).GetValue(request);
   if (total < 6 || total > capacity || (!Sparse && total / Ratio > 512)) total = 6;
-  int end = total - 5 + t;
+  int end = total - 5 + t % 6;
   int count = end / Ratio;
   if constexpr (Sparse) {
     int k = gm<int32_t>(lengths).GetValue(t);

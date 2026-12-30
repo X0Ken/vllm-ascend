@@ -136,7 +136,7 @@ register_meta_if_necessary("_C_ascend", "bf16_decode_projection", bf16_decode_pr
 def paged_decode_attention_meta(
     q, kv, sink, seq, pages, cmp, cmp_pages, ratio, indices, lengths, cos=None, sin=None, lut=None, previous=None
 ):
-    keys = q.new_empty((6, 512, 512)) if indices is not None and previous is None else None
+    keys = q.new_empty((q.shape[0], 512, 512)) if indices is not None and previous is None else None
     return torch.empty_like(q), keys
 
 

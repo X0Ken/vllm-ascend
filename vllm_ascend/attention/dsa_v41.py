@@ -519,9 +519,18 @@ class AscendDSAV41Impl:
         finish_swa_cache_write = None
         # The fused writer owns local page coordinates. PCP still needs its
         # gather callback, and packed caches use a different physical layout.
+        # Above three 16-row tiles the regular projection has better throughput.
         fused_query = (
             hasattr(attn, "decode_qkv_weight")
-            and hidden_states.shape[0] in (5, 6)
+            and (
+                hidden_states.shape[0] in (5, 6)
+                or (
+                    torch.npu.is_current_stream_capturing()
+                    and 1 < local_metadata.swa.num_reqs <= 8
+                    and local_metadata.swa.max_query_len in (5, 6)
+                    and hidden_states.shape[0] == local_metadata.swa.num_reqs * local_metadata.swa.max_query_len
+                )
+            )
             and hidden_states.dtype == torch.bfloat16
             and start_swa_cache_write is None
             and local_metadata.swa.global_metadata is None
@@ -639,7 +648,7 @@ class AscendDSAV41Impl:
             padded = F.pad(output, (0, 0, 0, 0, 0, hidden_states.shape[0] - output.shape[0]), value=0.0)
         if (
             hasattr(attn, "decode_output_a")
-            and padded.shape[0] in (5, 6)
+            and 5 <= padded.shape[0] <= 48
             and padded.is_contiguous()
             and padded.dtype == torch.bfloat16
             and torch.npu.is_current_stream_capturing()
@@ -943,27 +952,34 @@ class AscendDSAV41Impl:
         return shared.topk_indices[:num_tokens]
 
     def _paged_decode(self, attn, q, metadata, indices, cos, sin):
-        """Fuse inverse RoPE with BS1 window attention and reuse gathered keys within a source group."""
+        """Fuse inverse RoPE with uniform decode window attention and reuse gathered keys within a source group."""
         swa = metadata.swa
         tokens = q.shape[0]
+        batch = swa.num_reqs
+        # The kernel indexes a rectangular verification batch. Mixed prefill
+        # and variable query lengths require the general attention backend.
+        if not 1 <= batch <= 16 or tokens % batch:
+            return None
+        width = tokens // batch
         if (
             not hasattr(attn, "decode_inverse_table")
-            or tokens not in (5, 6)
+            or width not in (5, 6)
             or not torch.npu.is_current_stream_capturing()
             or q.shape != (tokens, 8, 512)
             or q.dtype != torch.bfloat16
             or not q.is_contiguous()
-            or swa.num_reqs != 1
+            or batch > 1
+            and swa.max_query_len != width
             or swa.num_actual_tokens != tokens
             or swa.num_input_tokens != tokens
             or swa.global_metadata is not None
             or swa.replay_block_table is not None
-            or swa.ori_mask_mode != (4 if tokens == 6 else 0)
+            or swa.ori_mask_mode != (4 if width == 6 else 0)
             or swa.ori_win_left != 127
             or swa.ori_win_right != 0
-            or bool(swa.causal) != (tokens == 6)
-            or (swa.ori_topk_length is not None) != (tokens == 5)
-            or (swa.ori_sparse_indices is not None) != (tokens == 5)
+            or bool(swa.causal) != (width == 6)
+            or (swa.ori_topk_length is not None) != (width == 5)
+            or (swa.ori_sparse_indices is not None) != (width == 5)
             or attn.window_size != 128
             or abs(attn.softmax_scale - 512**-0.5) > 1e-8
             or cos.dtype != torch.float32
@@ -975,32 +991,33 @@ class AscendDSAV41Impl:
         if cache.dtype != torch.bfloat16 or cache.shape[1:] != (128, 1, 512):
             return None
         ratio = self.role.compress_ratio if self.role.has_long_context else 0
-        seq = swa.seq_lens[:1]
+        seq = swa.seq_lens[:batch]
         source = pages = lengths = previous = None
         dense = getattr(attn, "decode_full_prefix", False)
         if ratio:
             source = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
-            pages = metadata.attention.block_table[:1]
+            pages = metadata.attention.block_table[:batch]
             if (
                 source.dtype != torch.bfloat16
                 or source.shape[1:] != (128 // ratio, 1, 512)
                 or pages.shape[1] < swa.block_table.shape[1]
+                or (batch > 1 and (dense or pages.shape[1] != swa.block_table.shape[1]))
             ):
                 return None
         if ratio and not dense:
             state = attn.shared_state
             if (
-                tokens != 6
+                width != 6
                 or ratio not in (1, 2)
                 or self.topology.index_topk != 512
                 or state.topk_lengths is None
                 or indices is None
-                or indices.shape != (6, 512)
+                or indices.shape != (tokens, 512)
                 or indices.data_ptr() != state.topk_indices.data_ptr()
-                or swa.block_table.shape[1] > 128
+                or swa.block_table.shape[1] > 1024
             ):
                 return None
-            lengths = state.topk_lengths[:6]
+            lengths = state.topk_lengths[:tokens]
             # Each index writer overwrites the same buffer. Only adjacent consumers on
             # the same stream with identical source and page coordinates can reuse it.
             key = (
@@ -1031,7 +1048,7 @@ class AscendDSAV41Impl:
             cache,
             attn.attn_sink,
             seq,
-            swa.block_table[:1],
+            swa.block_table[:batch],
             source,
             pages,
             ratio,

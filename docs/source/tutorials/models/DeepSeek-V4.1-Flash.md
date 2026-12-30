@@ -53,7 +53,7 @@ The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
-| A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
+| A2 | Ascend W4A8 or W8A8; model runner V2 | [One node, TP8/EP8 (W4A8)](#93-a2-single-node-performance-options) or two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT&950PR products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role. Prefill uses EPLB and SWA bounded replay. Optional [three-tier Memcache pooling](#541-memcache-kv-cache-pool). See also [experimental Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
 
@@ -78,7 +78,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | --- | --- | --- | --- | --- |
 | `DeepSeek-V4.1-Flash-1214-w4a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for performance. Includes DSpark draft parameters and INT8 Engram tables. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
-| `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
+| `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 1 or 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
 | `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT&950PR products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
@@ -3597,6 +3597,47 @@ and endpoints.
 
 ### 9.3 A2 Single-Node Performance Options
 
+For text generation on eight 910B3 NPUs, use the 1214 W4A8 checkpoint with
+INT8 Engram tables. Set `MODEL_PATH` to the local checkpoint directory.
+This TP8/EP8 configuration targets requests with a long shared prefix.
+It allows 32 scheduled sequences. With five DSpark draft tokens, the
+largest graph below covers 16 simultaneous six-token verification requests.
+
+Use the Rust frontend bundled with vLLM 0.36 for this configuration.
+If the image contains a different frontend version, set
+`VLLM_RUST_FRONTEND_PATH` to the absolute path of the matching
+`vllm-rs` binary inside the container. Check its version with
+`vllm-rs --version` and confirm that the startup log shows `RustFrontend`.
+
+```shell
+export VLLM_USE_RUST_FRONTEND=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_DETERMINISTIC=true
+export HCCL_BUFFSIZE=200
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+vllm serve "${MODEL_PATH}" \
+    --served-model-name dsv41 --tokenizer-mode deepseek_v41 \
+    --load-format safetensors --safetensors-load-strategy lazy \
+    --distributed-executor-backend mp --tensor-parallel-size 8 --enable-expert-parallel \
+    --quantization ascend --dtype bfloat16 --seed 42 \
+    --max-model-len 106496 --max-num-seqs 32 --max-num-batched-tokens 8192 \
+    --gpu-memory-utilization 0.9 --block-size 128 --async-scheduling \
+    --enable-prefix-caching --swa-bounded-replay \
+    --mm-encoder-tp-mode data --limit-mm-per-prompt '{"image": 0}' \
+    --speculative-config '{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enforce_eager": false}' \
+    --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24, 48, 72, 96]}' \
+    --engram-config '{"cpu_offload": true, "dp_shared_memory": false}' \
+    --additional-config '{"enable_cpu_binding": false, "enable_shared_expert_dp": false, "enable_flashcomm1": false}'
+```
+
+A 95% prefix hit on a 102,400-token prompt leaves 5,120 prompt tokens.
+SWA bounded replay limits work on cached tokens.
+The 8,192-token budget can fit this suffix in one scheduler iteration when
+other requests leave enough capacity. Larger prefill chunks can delay
+ongoing decode steps. Measure inter-token latency under mixed traffic.
+
 For an A2 DeepSeek V4.1 deployment with Model Runner V2, DP1 and no context
 parallelism, `enable_dsv41_graph_external_metadata` runs the target metadata
 producers on a separate NPU stream. The captured decode graph uses external
@@ -3705,7 +3746,11 @@ for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
 
 - The documented A3 deployments use either one server in colocated mode or two
   servers in 1P1D mode, with an Ascend W4A8 checkpoint and INT8 Engram storage.
-- The documented A2 deployments use two servers: one Prefill and one Decode
+- The A2 single-node W4A8 example was tested with text prompts of 102,400
+  tokens, 95% shared prefix hits, and 1,024 output tokens at concurrency
+  1, 8, and 16. The scheduling limit of 32 does not imply validation at
+  concurrency 32.
+- The A2 two-node deployments use one Prefill and one Decode
   server in 1P1D mode with an Ascend W4A8 checkpoint, or two servers in
   DP2/TP8/EP16 colocated mode. The A2 two-node colocated configuration has been
   validated with W4A8 weights for startup, smoke requests, and 16k-input

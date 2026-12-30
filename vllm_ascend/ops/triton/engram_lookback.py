@@ -157,3 +157,113 @@ def prepare_decode_pages(states, batch, starts, lookback, tables, *, metadata=No
     else:
         metadata.launch(args, warmup=warmup)
     return tuple(tables.input_block_tables), tables._get_slot_mapping_view(6)
+
+
+@triton.jit
+def _prepare_batch_pages(
+    mapping,
+    done,
+    history,
+    sampled,
+    draft,
+    ids,
+    positions,
+    lengths,
+    padding,
+    starts,
+    lookback,
+    counts,
+    source_ptrs,
+    target_ptrs,
+    strides,
+    sizes,
+    reach,
+    enabled,
+    slots,
+    history_stride,
+    batch_size,
+    capacity,
+    slot_stride,
+    start_count,
+):
+    # One program per (request, cache group). The last column publishes
+    # request inputs. Each group has a separate program for the padding tail.
+    task = tl.program_id(0)
+    row = task // 26
+    group = task % 26
+    if row == batch_size:
+        if group < 25:
+            for offset in tl.range(batch_size * 6, slot_stride, 512):
+                tail = offset + tl.arange(0, 512)
+                tl.store(slots + group * slot_stride + tail, -1, tail < slot_stride)
+        else:
+            index = tl.arange(0, 64)
+            tl.store(starts + index, tl.minimum(index, batch_size) * 6, index < start_count)
+            lane = tl.arange(0, 128)
+            tl.store(lookback + lane, -1, (lane >= batch_size * 3) & (lane < capacity * 3))
+    else:
+        state = tl.load(mapping + row)
+        base = tl.load(done + state).to(tl.int32)
+        lane = tl.arange(0, 8)
+        if group == 25:
+            proposed = tl.load(draft + state * 5 + tl.maximum(lane - 1, 0), lane < 6, other=0)
+            token = row * 6 + lane
+            tl.store(ids + token, tl.where(lane == 0, tl.load(sampled + state), proposed), lane < 6)
+            tl.store(positions + token, base + lane, lane < 6)
+            tl.store(lengths + row, base + 6)
+            tl.store(padding + token, tl.full((8,), 0, tl.int1), lane < 6)
+            previous = base - 1 - lane
+            tokens = tl.load(
+                history + state * history_stride + tl.maximum(previous, 0), (previous >= 0) & (lane < 3), other=-1
+            )
+            tl.store(lookback + row * 3 + lane, tokens, lane < 3)
+        else:
+            count = tl.load(counts + group * capacity + state)
+            span = tl.load(sizes + group)
+            stride = tl.load(strides + group)
+            window = tl.load(reach + group)
+            first = tl.where(window > 0, tl.maximum(base - window, 0) // span, 0)
+            source = tl.cast(tl.load(source_ptrs + group), tl.pointer_type(tl.int32)) + state * stride
+            target = tl.cast(tl.load(target_ptrs + group), tl.pointer_type(tl.int32)) + row * stride
+            for offset in tl.range(0, count, 512):
+                col = offset + tl.arange(0, 512)
+                pages = tl.load(source + col, mask=(col >= first) & (col < count), other=0)
+                tl.store(target + col, pages, mask=col < count)
+            pos = base + lane
+            active = (tl.load(enabled + group) != 0) & (lane < 6) & (pos // span < count)
+            block = tl.load(source + tl.where(active, pos // span, 0), mask=active, other=0)
+            tl.store(
+                slots + group * slot_stride + row * 6 + lane, tl.where(active, block * span + pos % span, -1), lane < 6
+            )
+
+
+def prepare_batch_pages(states, batch, starts, lookback, tables):
+    """Refresh verification inputs, history, page rows and slots for a fixed request mapping."""
+    size = batch.num_reqs
+    _prepare_batch_pages[((size + 1) * 26,)](
+        batch.idx_mapping,
+        states.num_computed_tokens.gpu,
+        states.all_token_ids.gpu,
+        states.last_sampled_tokens,
+        states.draft_tokens,
+        batch.input_ids,
+        batch.positions,
+        batch.seq_lens,
+        batch.is_padding,
+        starts,
+        lookback,
+        tables.num_blocks.gpu,
+        tables.block_table_ptrs,
+        tables.input_block_table_ptrs,
+        tables.block_table_strides,
+        tables.block_sizes_tensor,
+        tables.sliding_window_reach,
+        tables.slot_mapping_enabled,
+        tables.slot_mappings,
+        states.all_token_ids.gpu.stride(0),
+        size,
+        lookback.shape[0],
+        tables.slot_mappings.shape[1],
+        starts.numel(),
+    )
+    return tuple(table[:size] for table in tables.input_block_tables), tables._get_slot_mapping_view(size * 6)

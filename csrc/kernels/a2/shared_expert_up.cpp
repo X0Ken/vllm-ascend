@@ -122,13 +122,19 @@ OR OTHER DEALINGS IN THE WORK.
 Adapted from https://github.com/chiro2001/dsv41-910-latency
 Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 */
+#include "decode_tile.h"
 #include "shared_expert.h"
 
 extern "C" __global__ __aicore__ void shared_expert_up(GM_ADDR x, GM_ADDR w, GM_ADDR y, int t) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-  cube<5120, 576, 32, 1024, 1024>(x, w, y, GetBlockIdx() * 32, t);
+  const auto tile = DecodeTile::get<18, false>(t);
+  const int id = tile.stripe, start = tile.start;
+  t = tile.rows;
+  x += start * 5120;
+  y += start * 576 * sizeof(int32_t);
+  cube<5120, 576, 32, 1024, 1024>(x, w, y, id * 32, t);
 }
 
 extern "C" void launch_shared_expert_up(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, int rows) {
-  shared_expert_up<<<18, nullptr, stream>>>(x, w, y, rows);
+  shared_expert_up<<<18 * ((rows + 15) / 16), nullptr, stream>>>(x, w, y, rows);
 }

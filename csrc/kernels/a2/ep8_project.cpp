@@ -293,7 +293,7 @@ extern "C" __global__ __aicore__ void ep8_gemm(GM_ADDR x, GM_ADDR tags, GM_ADDR 
   TPipe pipe;
   Data data;
   data.init(pipe, x, tags, w, sc, y);
-  if (experts == 48)
+  if (experts == 48 && schedule == 0)
     data.run<5120, 4608, 128, 2560, 512>(rows, experts, 0);
   else if (schedule == 0)
     data.run<5120, 4608, 256, 1280, 256>(rows, experts, 2);

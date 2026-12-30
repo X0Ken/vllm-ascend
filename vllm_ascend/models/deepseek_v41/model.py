@@ -32,6 +32,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -1351,7 +1352,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_sinkhorn_iters,
         )
 
-    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
+    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None, *, batched=False):
         norm = self.post_attention_layernorm
         if self._supports_deepgemm_mega_mhc(x, residual, norm):
             args = self._mega_mhc_args(
@@ -1366,7 +1367,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             # A direct write into the expert buffer needs the unchanged local token layout.
             fused_ffn = getattr(self.mlp, "forward_after_mega_mhc", None)
             if (
-                fused_ffn is not None
+                not batched
+                and fused_ffn is not None
                 and not self.use_sequence_parallel
                 and not self.use_pcp
                 and self.mlp.tp_size == 1
@@ -1383,7 +1385,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
             x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+        if not batched:
+            x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
@@ -1472,7 +1475,15 @@ class DeepseekV41DecoderLayer(nn.Module):
         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
         image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None
-        if defer_reduction or can_run_decode_moe(self, x):
+        batched = image_token_mask is None and can_run_decode_moe(self, x, batched=True)
+        single = defer_reduction or can_run_decode_moe(self, x)
+        if batched:
+            residual, normalized, ffn_mixes = self._forward_ffn(
+                x, hidden_states, attn_mixes, input_ids, image_token_mask, batched=True
+            )
+            gate = self.mlp.gate(normalized)
+            logger.info_once("Capturing grouped EP8 projection and combine for %d rows", x.shape[0])
+        elif single:
             inputs = [
                 x,
                 hidden_states,
@@ -1488,11 +1499,17 @@ class DeepseekV41DecoderLayer(nn.Module):
                 inputs, self.decode_gate, None, self.decode_window if defer_reduction else None
             )
             ffn_mixes = MHCMixes(pre=pre, post=post, comb=comb)
+        else:
+            residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
+        if batched or single:
             if (
                 mhc_state is not None
                 and hasattr(self, "decode_window")
+                # Each tile reuses the same 30 HCCS lanes. Beyond two
+                # tiles, use the batched collective to avoid serial waits.
+                and normalized.shape[0] <= 12
                 and hasattr(next_layer, "decode_mhc_qkv")
-                and can_run_decode_moe(next_layer, normalized)
+                and can_run_decode_moe(next_layer, normalized, batched=batched)
             ):
                 # W2, TP reduction and the next mHC/Q-A/KV boundary share one launch.
                 inputs = [
@@ -1515,10 +1532,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 )
                 mhc_state.attention_qkv = (projected, None)
                 mhc_state.attention_inputs = (y, MHCMixes(pre=next_pre, post=post, comb=comb))
-                return hidden_states, pre
+                return hidden_states, ffn_mixes.pre
             x = decode_experts(self.mlp.experts, normalized, gate, input_ids)
-        else:
-            residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
         if mhc_state is not None and next_layer is not None:
             prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes, mhc_state)
             if prepared is not None:

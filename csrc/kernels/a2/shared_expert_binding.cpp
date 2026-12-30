@@ -138,7 +138,7 @@ uint8_t* checked(const at::Tensor& v, const at::Tensor& ref, at::ScalarType dtyp
 }
 at::Tensor up(const at::Tensor& input, const at::Tensor& weight) {
   const auto t = input.size(0);
-  TORCH_CHECK((t == 5 || t == 6) && input.dim() == 2 && input.size(1) == 5120);
+  TORCH_CHECK((t >= 5 && t <= 96) && input.dim() == 2 && input.size(1) == 5120);
   constexpr int width = 32;
   TORCH_CHECK(weight.dim() == 4 && weight.size(0) == 576 / width && weight.size(1) == 160 && weight.size(2) == width &&
               weight.size(3) == 32);
@@ -157,7 +157,7 @@ at::Tensor up(const at::Tensor& input, const at::Tensor& weight) {
 }
 at::Tensor down(const at::Tensor& act, const at::Tensor& weight, const at::Tensor& ws, const at::Tensor& xs) {
   const auto t = act.size(0);
-  TORCH_CHECK((t == 5 || t == 6) && act.dim() == 2 && act.size(1) == 288);
+  TORCH_CHECK((t >= 5 && t <= 96) && act.dim() == 2 && act.size(1) == 288);
   TORCH_CHECK(weight.dim() == 4 && weight.size(0) == 20 && weight.size(1) == 9 && weight.size(2) == 256 &&
               weight.size(3) == 32);
   auto raw = at::empty({t, 5120}, act.options().dtype(at::kInt));

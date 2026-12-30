@@ -135,10 +135,10 @@ using at::Tensor;
 using Ptr = uint8_t*;
 using U = uint32_t;
 constexpr int H = 5120, I = 2304;
-extern "C" void launch_ep8_dispatch(void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U, U);
+extern "C" void launch_ep8_dispatch(void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U, U, U);
 extern "C" void ep8_project(void*, Ptr, Ptr, Ptr, Ptr, Ptr, U, U, U);
 extern "C" void ep8_act(void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U, U, U, U);
-extern "C" void launch_ep8_sum(void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr);
+extern "C" void launch_ep8_sum(void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U, U);
 
 Ptr ptr(const Tensor& a) { return static_cast<Ptr>(a.data_ptr()); }
 Ptr arg(const Tensor& x, const Tensor& a, at::ScalarType type, at::IntArrayRef dims, bool baseFormat = true) {
@@ -155,7 +155,8 @@ auto current(const Tensor& a) {
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> up(const Tensor& x, const Tensor& ids, const Tensor& w, const Tensor& sc,
                                               const Tensor& bias, int64_t first) {
-  int64_t e = w.size(0), t = e == 48 ? 6 : 5, k = e == 48 ? 6 : 3, m = t * k;
+  int64_t e = w.size(0), t = x.size(0), k = e == 48 ? 6 : 3, m = t * k;
+  TORCH_CHECK(x.dim() == 2 && t > 0 && t <= 96 && t % (e == 48 ? 6 : 5) == 0);
   TORCH_CHECK((e == 48 || e == 16) && first >= 0 && first < 8 * e && first % e == 0);
 
   auto i = arg(x, x, at::kBFloat16, {t, H}), labels = arg(x, ids, at::kInt, {t, k});
@@ -171,7 +172,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> up(const Tensor& x, const Tensor& ids
   auto stream = current(x);
   at_npu::native::OpCommand cmd;
   cmd.Name("ep8_up").SetCustomHandler([=]() {
-    launch_ep8_dispatch(stream, i, labels, a, j, p, z, first, e);
+    launch_ep8_dispatch(stream, i, labels, a, j, p, z, first, e, t);
     ep8_project(stream, a, p, weight, scales, r, m, e, 0);
     ep8_act(stream, r, p, b, z, q, s, 2 * I, e, m, 1);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
@@ -181,8 +182,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> up(const Tensor& x, const Tensor& ids
 }
 
 Tensor down(const Tensor& mid, const Tensor& tags, const Tensor& w, const Tensor& sc) {
-  int64_t e = w.size(0), m = e == 48 ? 36 : 15;
-  TORCH_CHECK(e == 16);
+  int64_t e = w.size(0), m = mid.size(0);
+  TORCH_CHECK((e == 16 || e == 48) && m > 0 && m <= 576);
 
   auto x = arg(mid, mid, at::kChar, {m, I}), p = arg(mid, tags, at::kInt, {m});
   auto weight = arg(mid, w, at::kInt, {e, I, H / 8}, false), scales = arg(mid, sc, at::kLong, {e, 1, H});
@@ -200,8 +201,8 @@ Tensor down(const Tensor& mid, const Tensor& tags, const Tensor& w, const Tensor
 
 Tensor combine(const Tensor& raw, const Tensor& bias, const Tensor& scales, const Tensor& idx, const Tensor& tags,
                const Tensor& weights, const Tensor& extra) {
-  int64_t e = bias.size(0), t = e == 48 ? 6 : 5, k = e == 48 ? 6 : 3, m = t * k;
-  TORCH_CHECK(e == 16);
+  int64_t e = bias.size(0), t = extra.size(0), k = e == 48 ? 6 : 3, m = t * k;
+  TORCH_CHECK((e == 16 || e == 48) && t > 0 && t <= 96);
   auto x = arg(raw, raw, at::kHalf, {2 * m, H}), b = arg(raw, bias, at::kFloat, {e, H});
   auto s = arg(raw, scales, at::kFloat, {m}), j = arg(raw, idx, at::kInt, {m});
   auto a = arg(raw, tags, at::kInt, {m}), p = arg(raw, weights, at::kFloat, {t, k});
@@ -211,7 +212,7 @@ Tensor combine(const Tensor& raw, const Tensor& bias, const Tensor& scales, cons
   auto stream = current(raw);
   at_npu::native::OpCommand cmd;
   cmd.Name("ep8_combine").SetCustomHandler([=]() {
-    launch_ep8_sum(stream, x, b, s, j, a, p, y, shared);
+    launch_ep8_sum(stream, x, b, s, j, a, p, y, shared, t, k);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   });
   cmd.Run();
@@ -219,28 +220,31 @@ Tensor combine(const Tensor& raw, const Tensor& bias, const Tensor& scales, cons
 }
 }  // namespace
 
-extern "C" void launch_wave(void*, uint8_t**);
+extern "C" void launch_wave(void*, uint8_t**, int);
 
 namespace {
 Tensor run_wave(const Tensor& mid, const Tensor& tags, const Tensor& w, const Tensor& sc, const Tensor& bias,
                 const Tensor& sm, const Tensor& idx, const Tensor& scores, const Tensor& shared) {
-  auto raw = at::empty({72, H}, mid.options().dtype(at::kHalf));
-  auto result = at::empty({6, H}, mid.options().dtype(at::kBFloat16));
-  std::array<Ptr, 11> args = {arg(mid, mid, at::kChar, {36, I}),
-                              arg(mid, tags, at::kInt, {36}),
+  const int64_t rows = shared.size(0);
+  TORCH_CHECK(rows >= 6 && rows <= 96 && rows % 6 == 0);
+  const int64_t routes = rows * 6;
+  auto raw = at::empty({2 * routes, H}, mid.options().dtype(at::kHalf));
+  auto result = at::empty({rows, H}, mid.options().dtype(at::kBFloat16));
+  std::array<Ptr, 11> args = {arg(mid, mid, at::kChar, {routes, I}),
+                              arg(mid, tags, at::kInt, {routes}),
                               arg(mid, w, at::kInt, {48, I, H / 8}, false),
                               arg(mid, sc, at::kLong, {48, 1, H}),
                               ptr(raw),
                               arg(mid, bias, at::kFloat, {48, H}),
-                              arg(mid, sm, at::kFloat, {36}),
-                              arg(mid, idx, at::kInt, {36}),
-                              arg(mid, scores, at::kFloat, {6, 6}),
-                              arg(mid, shared, at::kBFloat16, {6, H}),
+                              arg(mid, sm, at::kFloat, {routes}),
+                              arg(mid, idx, at::kInt, {routes}),
+                              arg(mid, scores, at::kFloat, {rows, 6}),
+                              arg(mid, shared, at::kBFloat16, {rows, H}),
                               ptr(result)};
   auto stream = current(mid);
   at_npu::native::OpCommand cmd;
   cmd.Name("dsv41_wave20").SetCustomHandler([=]() mutable {
-    launch_wave(stream, args.data());
+    launch_wave(stream, args.data(), rows);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   });
   cmd.Run();

@@ -1207,7 +1207,7 @@ class AscendSharedExperts:
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
                 packed = getattr(self.layer.gate_up_proj, "shared_decode_weight", None)
-                if packed is not None and quantized_x.shape[0] in (5, 6) and quantized_x.is_contiguous():
+                if packed is not None and 5 <= quantized_x.shape[0] <= 48 and quantized_x.is_contiguous():
                     gate_up = torch.ops._C_ascend.shared_expert_up(quantized_x, packed)
                 else:
                     gate_up = torch_npu.npu_quant_matmul(
@@ -1295,7 +1295,7 @@ class AscendSharedExperts:
         packed = getattr(self.layer.down_proj, "shared_decode_weight", None)
         if (
             packed is not None
-            and quantized_x.shape[0] in (5, 6)
+            and 5 <= quantized_x.shape[0] <= 48
             and submitted_gate_up.hidden_states.dtype == torch.bfloat16
             and self.layer.down_proj.weight_scale.dtype == torch.bfloat16
             and self.layer.down_proj.weight_scale.is_contiguous()

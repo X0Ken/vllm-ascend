@@ -122,6 +122,7 @@ OR OTHER DEALINGS IN THE WORK.
 Adapted from https://github.com/chiro2001/dsv41-910-latency
 Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 */
+#include "decode_tile.h"
 #include "shared_expert.h"
 
 namespace {
@@ -129,14 +130,15 @@ template <int W>
 __aicore__ inline void vector(GM_ADDR raw, GM_ADDR ws, GM_ADDR xs, GM_ADDR dst, int col, int t, int sub,
                               int signal = 8) {
   constexpr int L = P * W;
-  const int r0 = sub * P;
-  const uint16_t rows = static_cast<uint16_t>(sub ? t - P : P);
+  const int halfRows = (t + 1) / 2;
+  const int r0 = sub * halfRows;
+  const uint16_t rows = static_cast<uint16_t>(sub ? t - halfRows : halfRows);
   auto wb = ub<B>(0, W);
-  auto xr = ub<int32_t>(2048, L);
-  auto yf = ub<float>(6144, L);
-  auto sc = ub<float>(10240, L);
-  auto sf = ub<float>(14336, 256);
-  auto yb = ub<B>(16384, L);
+  auto xr = ub<int32_t>(4096, L);
+  auto yf = ub<float>(12288, L);
+  auto sc = ub<float>(20480, L);
+  auto sf = ub<float>(28672, 256);
+  auto yb = ub<B>(32768, L);
   DataCopy(wb, gm<B>(ws)[col], W);
   DataCopyPad(sf, gm<float>(xs)[r0], DataCopyExtParams{1, static_cast<uint32_t>(4 * rows), 0, 0, 0},
               DataCopyPadExtParams<float>{true, 0, static_cast<uint8_t>(8 - rows), 0.f});
@@ -165,7 +167,13 @@ __aicore__ inline void vector(GM_ADDR raw, GM_ADDR ws, GM_ADDR xs, GM_ADDR dst, 
 extern "C" __global__ __aicore__ void shared_expert_down(GM_ADDR x, GM_ADDR w, GM_ADDR ws, GM_ADDR xs, GM_ADDR raw,
                                                          GM_ADDR y, int t) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-  int id = GetBlockIdx();
+  const auto tile = DecodeTile::get<20>(t);
+  const int id = tile.stripe, start = tile.start;
+  t = tile.rows;
+  x += start * 288;
+  xs += start * sizeof(float);
+  raw += start * N * sizeof(int32_t);
+  y += start * N * sizeof(B);
   if ASCEND_IS_AIC {
     cube<288, 5120, 256, 96, 96>(x, w, raw, id * 256, t);
   } else {
@@ -175,5 +183,5 @@ extern "C" __global__ __aicore__ void shared_expert_down(GM_ADDR x, GM_ADDR w, G
 
 extern "C" void launch_shared_expert_down(void* stream, uint8_t* x, uint8_t* w, uint8_t* ws, uint8_t* xs, uint8_t* raw,
                                           uint8_t* y, int rows) {
-  shared_expert_down<<<20, nullptr, stream>>>(x, w, ws, xs, raw, y, rows);
+  shared_expert_down<<<20 * ((rows + 15) / 16), nullptr, stream>>>(x, w, ws, xs, raw, y, rows);
 }

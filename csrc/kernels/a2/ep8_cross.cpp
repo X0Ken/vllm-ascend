@@ -129,7 +129,8 @@ Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 #include "fanout8.h"
 extern "C" __global__ __aicore__ void ep8Cross(ARGS, GM_ADDR mid, GM_ADDR tags, GM_ADDR wt, GM_ADDR sc, GM_ADDR raw,
                                                GM_ADDR bias, GM_ADDR sm, GM_ADDR idxs, GM_ADDR scores, GM_ADDR shared,
-                                               GM_ADDR table, int n, int mode) {
+                                               GM_ADDR table, int rows, int mode) {
+  constexpr int n = 6;
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   int id = GetBlockIdx();
   bool both = mode & 1;
@@ -138,65 +139,89 @@ extern "C" __global__ __aicore__ void ep8Cross(ARGS, GM_ADDR mid, GM_ADDR tags, 
 
   int ix = id;
   if ASCEND_IS_AIC {
-    epdot::project_ep(mid, tags, wt, sc, raw, 0);
+    epdot::project_ep(mid, tags, wt, sc, raw, 0, rows * 6);
   } else {
     SyncAll<false>();
-    if (ix < 30) {
-      epmerge::ep_sum<6, 6, 5, true>(raw, bias, sm, idxs, tags, scores, x, shared, ix, false);
-      PipeBarrier<PIPE_ALL>();
-      exchange8(table, ix);
-    }
   }
+  // Complete the grouped W2 once. Each six-row tile reuses the same
+  // 30 HCCS lanes and scratch, with global route indices into W2.
+  for (int row = 0; row < rows; row += n) {
+    if ASCEND_IS_AIV {
+      if (ix < 30) {
+        epmerge::ep_sum<6, 6, 5, true>(raw, bias, sm, idxs, tags, scores, x, shared, ix + row * 5, false, rows * 6);
+        PipeBarrier<PIPE_ALL>();
+        exchange8(table, ix);
+      }
+    }
 
-  if ASCEND_IS_AIC {
-    load_cube_w(w);
-    preload_b();
-    if (id < G && early > 0) {
-      load_part(b, id, 0);
-      if (early == 2) load_part(b, id, 1);
-    }
-  } else {
-    if (ix < 5 * n)
-      post_collapse<false, true, true>(x, r, pre, post, comb, gamma, nr, y, tmp + n * OFF * sizeof(float), NE, ix);
-    else if (ix < 6 * n)
-      prepare_gamma(gamma);
-  }
-  barrier();
-  if ASCEND_IS_AIC {
-    project<512, true, 1024, true, true>(tmp, n, id);
-    if (id < G && early < 2) {
-      if (early == 0) load_part(b, id, 0);
-      load_part(b, id, 1);
-    }
-  } else {
-    if (ix < 3 * n) prepare_mixer(scale, base, ix / n);
-    if (ix >= 5 * n && ix < 6 * n) {
-      normalize(y, y, gamma, nullptr, ix - 5 * n, NE, 1, true);
-      quantize_y(q, sx, ix - 5 * n, 0);
-    }
-  }
-  barrier();
-  if ASCEND_IS_AIC {
-    if (id < G) qkv(q, b, out, id, n, true);
-  } else {
-    if (ix < 3 * n) {
-      finish(tmp, scale, base, na, np, nc, n, NE, HE, 20, ix, false, true, true);
-      PipeBarrier<PIPE_ALL>();
-    }
-    int idx = id / 2;
-    if (idx >= G) return;
-    if (both) {
-      if (idx == G - 1)
-        part<64, true>(out, ws, sx, ab, idx, n, id & 1);
-      else
-        part<96, true>(out, ws, sx, ab, idx, n, id & 1);
-    } else if (id & 1) {
-      if (idx == G - 1)
-        part<64, false>(out, ws, sx, ab, idx, n, 0);
-      else
-        part<96, false>(out, ws, sx, ab, idx, n, 0);
+    if ASCEND_IS_AIC {
+      load_cube_w(w);
+      preload_b();
+      if (id < G && early > 0) {
+        load_part(b, id, 0);
+        if (early == 2) load_part(b, id, 1);
+      }
     } else {
-      CrossCoreWaitFlag(8);
+      if (ix < 5 * n)
+        post_collapse<false, true, true>(x, r, pre, post, comb, gamma, nr, y, tmp + n * OFF * sizeof(float), NE, ix);
+      else if (ix < 6 * n)
+        prepare_gamma(gamma);
+    }
+    barrier();
+    if ASCEND_IS_AIC {
+      project<512, true, 1024, true, true>(tmp, n, id);
+      if (id < G && early < 2) {
+        if (early == 0) load_part(b, id, 0);
+        load_part(b, id, 1);
+      }
+    } else {
+      if (ix < 3 * n) prepare_mixer(scale, base, ix / n);
+      if (ix >= 5 * n && ix < 6 * n) {
+        normalize(y, y, gamma, nullptr, ix - 5 * n, NE, 1, true);
+        quantize_y(q, sx, ix - 5 * n, 0);
+      }
+    }
+    barrier();
+    if ASCEND_IS_AIC {
+      if (id < G) qkv(q, b, out, id, n, true);
+    } else {
+      if (ix < 3 * n) {
+        finish(tmp, scale, base, na, np, nc, n, NE, HE, 20, ix, false, true, true);
+        PipeBarrier<PIPE_ALL>();
+      }
+      int idx = id / 2;
+      if (idx < G) {
+        if (both) {
+          if (idx == G - 1)
+            part<64, true>(out, ws, sx, ab, idx, n, id & 1);
+          else
+            part<96, true>(out, ws, sx, ab, idx, n, id & 1);
+        } else if (id & 1) {
+          if (idx == G - 1)
+            part<64, false>(out, ws, sx, ab, idx, n, 0);
+          else
+            part<96, false>(out, ws, sx, ab, idx, n, 0);
+        } else {
+          CrossCoreWaitFlag(8);
+        }
+      }
+    }
+    if (row + n < rows) {
+      barrier();
+      x += n * H * 2;
+      r += n * 4 * H * 2;
+      pre += n * 4 * 4;
+      post += n * 4 * 4;
+      comb += n * 16 * 4;
+      nr += n * 4 * H * 2;
+      y += n * H * 2;
+      np += n * 4 * 4;
+      nc += n * 16 * 4;
+      na += n * 4 * 4;
+      q += n * H;
+      sx += n * 4;
+      out += n * OUT * 4;
+      ab += n * OUT * 2;
     }
   }
 }

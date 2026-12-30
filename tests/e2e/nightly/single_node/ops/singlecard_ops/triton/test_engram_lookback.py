@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41.decode_metadata import DecodeLayout
-from vllm_ascend.ops.triton.engram_lookback import prepare_decode_pages, prepare_decode_row
+from vllm_ascend.ops.triton.engram_lookback import prepare_batch_pages, prepare_decode_pages, prepare_decode_row
 
 
 @pytest.mark.parametrize("base", [0, 2, 127, 2048])
@@ -123,3 +123,74 @@ def test_prepare_decode_pages(monkeypatch):
             assert src.tolist() == [i - 1 if i % 2 else 0 for i in range(base, base + 6)]
             assert c[:, 0].tolist() == src.tolist()
             assert torch.equal(c, -s)
+
+
+@pytest.mark.parametrize("size", [1, 8, 16])
+@pytest.mark.parametrize("capacity", [16, 32])
+def test_prepare_batch_pages(size, capacity):
+    """Cross page boundaries with nonidentity request IDs and mixed window sizes."""
+
+    def device(data, dtype=torch.int32):
+        return torch.as_tensor(data, dtype=dtype, device="npu")
+
+    order = torch.arange(capacity - 1, capacity - 1 - size, -1)
+    lengths = 102398 - 128 * torch.arange(capacity)
+    positions = lengths[order, None] + torch.arange(6)
+    history = torch.arange(capacity * 102400).view(capacity, -1)
+    ids = torch.arange(capacity * 6).view(capacity, 6)
+    states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=device(lengths)),
+        all_token_ids=SimpleNamespace(gpu=device(history)),
+        last_sampled_tokens=device(ids[:, 0].contiguous()),
+        draft_tokens=device(ids[:, 1:].contiguous()),
+    )
+    batch = SimpleNamespace(
+        num_reqs=size,
+        idx_mapping=device(order),
+        input_ids=device(torch.zeros(size * 6)),
+        positions=device(torch.zeros(size * 6), torch.int64),
+        seq_lens=device(torch.zeros(size)),
+        is_padding=device(torch.ones(size * 6), torch.bool),
+    )
+    sizes = [128, 32, 32] + [128] * 22
+    strides = [106496 // span for span in sizes]
+    pages = [
+        torch.arange(capacity * stride).view(capacity, stride) + group * 60000 for group, stride in enumerate(strides)
+    ]
+    source = [device(page) for page in pages]
+    dest = [torch.full_like(page, -1) for page in source]
+    counts = [(lengths + 5) // span + 1 for span in sizes]
+    slots = device(torch.zeros(25, 8192), torch.int64)
+    tables = SimpleNamespace(
+        num_blocks=SimpleNamespace(gpu=device(torch.stack(counts))),
+        block_table_ptrs=device([p.data_ptr() for p in source], torch.int64),
+        input_block_tables=dest,
+        input_block_table_ptrs=device([p.data_ptr() for p in dest], torch.int64),
+        block_table_strides=device(strides, torch.int64),
+        block_sizes_tensor=device(sizes),
+        sliding_window_reach=device([128] + [0] * 24),
+        slot_mapping_enabled=device([True] * 24 + [False], torch.bool),
+        slot_mappings=slots,
+        _get_slot_mapping_view=lambda n: slots[:, :n],
+    )
+    starts, lookback = device(torch.zeros(capacity + 2)), device(torch.zeros(capacity, 3))
+    published, live = prepare_batch_pages(states, batch, starts, lookback, tables)
+    assert batch.input_ids.tolist() == ids[order].flatten().tolist()
+    assert batch.positions.tolist() == positions.flatten().tolist()
+    assert batch.seq_lens.tolist() == (lengths[order] + 6).tolist()
+    assert not batch.is_padding.any()
+    assert starts.tolist() == [min(i, size) * 6 for i in range(capacity + 2)]
+    assert lookback[:size].tolist() == history[order[:, None], lengths[order, None] - 1 - torch.arange(3)].tolist()
+    assert (lookback[size:].cpu() == -1).all()
+    assert (slots[:, size * 6 :].cpu() == -1).all()
+    for group, span in enumerate(sizes):
+        expected = pages[group][order[:, None], positions // span] * span + positions % span
+        if group == 24:
+            expected.fill_(-1)
+        assert live[group].tolist() == expected.flatten().tolist()
+        rows = pages[group][order]
+        columns = torch.arange(strides[group])
+        rows[columns >= counts[group][order, None]] = -1
+        if group == 0:
+            rows[columns < (lengths[order, None] - 128) // span] = 0
+        assert torch.equal(published[group].cpu().long(), rows)

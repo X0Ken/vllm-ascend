@@ -145,7 +145,7 @@ std::vector<T> project(const at::TensorList x, const T& packed, const std::optio
   const bool wo = window.has_value() && !ws.has_value();
   TORCH_CHECK(x.size() == (cross ? 18 : wo ? 10 : 9) && x[0].dim() == 2);
   const int n = x[0].size(0);
-  TORCH_CHECK(n == 5 || n == 6);
+  TORCH_CHECK(n == 5 || n == 6 || (cross && n > 6 && n <= 96 && n % 6 == 0));
   const int width = n == 6 ? 384 : 128;
   std::array<U, 32> args{};
   auto check = [&](int pos, const T& v, at::ScalarType dtype, at::IntArrayRef shape) {
@@ -191,20 +191,20 @@ std::vector<T> project(const at::TensorList x, const T& packed, const std::optio
   }
   T epraw;
   if (cross) {
-    TORCH_CHECK(n == 6 && qa);
-    check(21, x[9], at::kChar, {36, 2304});
-    check(22, x[10], at::kInt, {36});
+    TORCH_CHECK(qa);
+    check(21, x[9], at::kChar, {n * 6, 2304});
+    check(22, x[10], at::kInt, {n * 6});
     check(23, x[11], at::kInt, {48, 2304, 640});
     check(24, x[12], at::kLong, {48, 1, 5120});
-    epraw = alloc(25, at::kHalf, {72, 5120});
+    epraw = alloc(25, at::kHalf, {n * 12, 5120});
     check(26, x[13], at::kFloat, {48, 5120});
-    check(27, x[14], at::kFloat, {36});
-    check(28, x[15], at::kInt, {36});
-    check(29, x[16], at::kFloat, {6, 6});
-    check(30, x[17], at::kBFloat16, {6, 5120});
+    check(27, x[14], at::kFloat, {n * 6});
+    check(28, x[15], at::kInt, {n * 6});
+    check(29, x[16], at::kFloat, {n, 6});
+    check(30, x[17], at::kBFloat16, {n, 5120});
   }
   if (window) {
-    TORCH_CHECK(n == 6);
+    TORCH_CHECK(n == 6 || cross);
     check(31, (*window)->table(), at::kLong, {9});
   }
   auto stream = c10_npu::getCurrentNPUStream().stream();

@@ -136,7 +136,7 @@ U ptr(const T& t) { return reinterpret_cast<U>(t.data_ptr()); }
 std::tuple<T, T, T> run(const T& ab, const T& qg, const T& kg, const T& c, const T& s, const T& lut, T cache,
                         const T& xy) {
   const auto n = ab.size(0);
-  TORCH_CHECK(n == 5 || n == 6);
+  TORCH_CHECK(n >= 5 && n <= 96);
   for (const auto& x : {ab, qg, kg, cache}) {
     TORCH_CHECK(x.device() == ab.device() && x.scalar_type() == at::kBFloat16);
   }
@@ -182,7 +182,7 @@ extern "C" void launch_dsv41_query_rope(void*, int, int, int, U*);
 T query_rope(const T& qi, const T& qs, const T& weights, const T& scales, const T& c, const T& s, const T& lut) {
   TORCH_CHECK(qi.dim() == 2 && qi.size(1) == 1280);
   const auto n = qi.size(0);
-  TORCH_CHECK(n == 5 || n == 6);
+  TORCH_CHECK(n >= 5 && n <= 96);
   for (const auto& x : {qi, qs, weights, scales, lut}) {
     TORCH_CHECK(x.device() == qi.device() && x.is_contiguous());
   }

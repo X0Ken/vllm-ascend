@@ -128,7 +128,7 @@ Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 using namespace AscendC;
 namespace {
 using B = bfloat16_t;
-constexpr int N = 5120, P = 3;
+constexpr int N = 5120, P = 8;
 template <typename T>
 __aicore__ inline GlobalTensor<T> gm(GM_ADDR p) {
   GlobalTensor<T> z;

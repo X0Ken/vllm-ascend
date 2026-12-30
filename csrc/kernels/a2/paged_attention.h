@@ -370,7 +370,7 @@ __aicore__ inline void vector(GM_ADDR sink, GM_ADDR score, GM_ADDR prob, GM_ADDR
     // Retain the masked leading columns to preserve FP32 reduction order.
     if constexpr (Parts == 1) {
       if (r == -2) {
-        const int right = actual - 5 + t;
+        const int right = actual - 5 + t % 6;
         const int left = right > 128 ? right - 128 : 0;
         fence<HardEvent::V_S>();
         for (int j = 0; j < R; j++) {

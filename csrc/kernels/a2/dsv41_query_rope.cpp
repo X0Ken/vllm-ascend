@@ -124,11 +124,12 @@ Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 */
 // TP8 DSv4.1 Q_B (1280 -> 8 x 512) followed by BF16 interleaved RoPE.
 // Each Cube publishes a single stripe to its two vector peers.
+#include "decode_tile.h"
 #include "kernel_operator.h"
 using namespace AscendC;
 namespace {
 using B = bfloat16_t;
-constexpr int K = 1280, N = 4096, P = 3, D = 128;
+constexpr int K = 1280, N = 4096, P = 8, D = 128;
 template <typename T>
 __aicore__ inline GlobalTensor<T> gm(GM_ADDR p) {
   GlobalTensor<T> z;
@@ -200,18 +201,19 @@ template <int W, bool Tail>
 __aicore__ inline void vector(GM_ADDR raw, GM_ADDR ws, GM_ADDR xs, GM_ADDR cos, GM_ADDR sin, GM_ADDR lut, GM_ADDR dst,
                               int col, int t, int sub, int cs, int ss) {
   constexpr int L = P * W;
-  const int r0 = sub * P;
-  const uint16_t rows = static_cast<uint16_t>(sub ? t - P : P);
+  const int halfRows = (t + 1) / 2;
+  const int r0 = sub * halfRows;
+  const uint16_t rows = static_cast<uint16_t>(sub ? t - halfRows : halfRows);
   auto wb = ub<B>(0, W);
-  auto xr = ub<int32_t>(2048, L);
-  auto yf = ub<float>(6144, L);
-  auto sc = ub<float>(10240, L);
-  auto sf = ub<float>(14336, 256);
-  auto yb = ub<B>(16384, L);
-  auto c = ub<float>(20480, P * 64), s = ub<float>(21504, P * 64);
-  auto pair = ub<uint32_t>(22528, 64);
-  auto sign = ub<float>(23040, 64);
-  auto x = ub<float>(24576, P * 64), other = ub<float>(25600, P * 64);
+  auto xr = ub<int32_t>(4096, L);
+  auto yf = ub<float>(12288, L);
+  auto sc = ub<float>(20480, L);
+  auto sf = ub<float>(28672, 256);
+  auto yb = ub<B>(32768, L);
+  auto c = ub<float>(40960, P * 64), s = ub<float>(43008, P * 64);
+  auto pair = ub<uint32_t>(45056, 64);
+  auto sign = ub<float>(46080, 64);
+  auto x = ub<float>(49152, P * 64), other = ub<float>(51200, P * 64);
   DataCopy(wb, gm<B>(ws)[col], W);
   DataCopyPad(sf, gm<float>(xs)[r0], DataCopyExtParams{1, static_cast<uint32_t>(4 * rows), 0, 0, 0},
               DataCopyPadExtParams<float>{true, 0, static_cast<uint8_t>(8 - rows), 0.f});
@@ -261,7 +263,15 @@ extern "C" __global__ __aicore__ void dsv41_query_rope(GM_ADDR x, GM_ADDR w, GM_
                                                        GM_ADDR s, GM_ADDR lut, GM_ADDR raw, GM_ADDR y, int t, int cs,
                                                        int ss) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-  const int id = GetBlockIdx();
+  const auto tile = DecodeTile::get<16>(t);
+  const int id = tile.stripe, start = tile.start;
+  t = tile.rows;
+  x += start * K;
+  xs += start * sizeof(float);
+  c += start * cs * sizeof(float);
+  s += start * ss * sizeof(float);
+  raw += start * N * sizeof(int32_t);
+  y += start * N * sizeof(B);
   if ASCEND_IS_AIC {
     cube<256, 640>(x, w, raw, id * 256, t);
   } else {
@@ -275,5 +285,6 @@ extern "C" __global__ __aicore__ void dsv41_query_rope(GM_ADDR x, GM_ADDR w, GM_
 }
 
 extern "C" void launch_dsv41_query_rope(void* stream, int t, int cs, int ss, uint8_t** a) {
-  dsv41_query_rope<<<16, nullptr, stream>>>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], t, cs, ss);
+  dsv41_query_rope<<<16 * ((t + 15) / 16), nullptr, stream>>>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], t,
+                                                              cs, ss);
 }

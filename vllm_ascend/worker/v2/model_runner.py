@@ -1393,7 +1393,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         prepare_decode = getattr(self.model_state, "prepare_decode_inputs", None)
-        if prepare_decode is not None and self.max_num_reqs == 1:
+        if prepare_decode is not None:
             batch = prepare_decode(self, scheduler_output, batch_req_state, batch_desc, num_active_loras)
             if batch is not None:
                 update_cos_sin(batch.positions)

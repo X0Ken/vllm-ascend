@@ -72,7 +72,8 @@ class AscendEngram(nn.Module):
         local = torch.nn.functional.linear(rows, shard)
         gathered = get_tp_group().all_gather(local, dim=0)
         # Drop each stripe's 32 padding channels and undo rank-major ordering.
-        return gathered.view(8, 6, 20, 192)[..., :160].permute(1, 2, 0, 3).contiguous().view(6, 25600)
+        n = rows.shape[0]
+        return gathered.view(8, n, 20, 192)[..., :160].permute(1, 2, 0, 3).contiguous().view(n, 25600)
 
     def supports_packed_lookup(self) -> bool:
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
@@ -95,7 +96,10 @@ class AscendEngram(nn.Module):
                 return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
         elif (
             hasattr(self, "decode_wkv_shard")
-            and rows.shape == (6, 6144)
+            and rows.ndim == 2
+            and rows.shape[1] == 6144
+            and 6 <= rows.shape[0] <= 96
+            and rows.shape[0] % 6 == 0
             and rows.dtype == torch.bfloat16
             and rows.is_contiguous()
             and torch.npu.is_current_stream_capturing()

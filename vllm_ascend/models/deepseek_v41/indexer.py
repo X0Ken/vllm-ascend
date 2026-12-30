@@ -3,6 +3,7 @@
 """V4.1 index projections, MQA and cross-layer candidate selection."""
 
 import logging
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -11,6 +12,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -71,8 +73,8 @@ class DeepseekV41Indexer(nn.Module):
         main_q_projection,
     ):
         super().__init__()
-        # Only the TP8 DSpark K5 decode graph has been qualified. Candidate
-        # buffers stay rank-local, so pipeline transport must never see them.
+        # Candidate buffers stay rank-local across layers, so pipeline
+        # transport must never see them.
         parallel = getattr(vllm_config, "parallel_config", None)
         spec = getattr(vllm_config, "speculative_config", None)
         self.shard_qli = (
@@ -352,30 +354,54 @@ class DeepseekV41Indexer(nn.Module):
         seqused_k = source_metadata.cache_seq_lens
         residual = source_metadata.cmp_residual
         block_table = source_metadata.block_table
-        shard = (
+        tokens = quantized_query.shape[0]
+        shard_decode = (
             self.shard_qli
-            and source_metadata.num_reqs == 8
+            and source_metadata.num_reqs in (8, 16)
             and source_metadata.max_query_len == 6
-            and quantized_query.shape[0] == 48
+            and tokens == source_metadata.num_reqs * 6
             and torch.npu.is_current_stream_capturing()
         )
+        # Split long prompt chunks by query, keeping replicated paged KV.
+        # Equal work on all ranks also keeps the selected-index gather flat.
+        shard_prefill = (
+            self.shard_qli
+            and tokens >= 1024
+            and tokens % 8 == 0
+            and not torch.npu.is_current_stream_capturing()
+            and source_metadata.num_prefills > 0
+            and source_metadata.causal is True
+            and source_metadata.num_actual_tokens == tokens
+            and source_metadata.query_start_loc_cpu is not None
+            and source_metadata.query_start_loc_cpu.device.type == "cpu"
+        )
+        shard = shard_decode or shard_prefill
         if shard:
             group = get_tp_group()
-            rows = source_metadata.num_reqs // group.world_size
-            start = group.rank_in_group * rows
-            reqs = slice(start, start + rows)
-            width = source_metadata.max_query_len
-            local = slice(start * width, (start + rows) * width)
-            cu_seqlens_q = cu_seqlens_q[start : start + rows + 1] - cu_seqlens_q[start : start + 1]
-            seqused_k = seqused_k[reqs]
-            residual = residual[reqs] if residual is not None else None
+            width = tokens // group.world_size
+            begin = group.rank_in_group * width
+            local = slice(begin, begin + width)
+            if shard_prefill:
+                logger.info_once("Sharding long prefill index queries across TP8")
+                reqs, cu_seqlens_q, seqused_k, residual = _split_prefill_queries(
+                    source_metadata, begin, begin + width, self.compress_ratio
+                )
+            else:
+                logger.info_once("Sharding %d decode requests across TP8 indexers", source_metadata.num_reqs)
+                start = begin // 6
+                stop = start + width // 6
+                reqs = slice(start, stop)
+                cu_seqlens_q = cu_seqlens_q[start : stop + 1] - cu_seqlens_q[start : start + 1]
+                seqused_k = seqused_k[reqs]
+                residual = residual[reqs] if residual is not None else None
+            rows = seqused_k.numel()
             block_table = block_table[reqs]
             quantized_query = quantized_query[local]
             query_scale = query_scale[local]
             weights = weights[local]
             # Candidate producers and consumers use the same local prefix of the shared buffer.
-            candidates = candidates[: rows * width] if candidates is not None else None
-            candidate_lengths = candidate_lengths[: rows * width] if candidate_lengths is not None else None
+            candidates = candidates[:width] if candidates is not None else None
+            candidate_lengths = candidate_lengths[:width] if candidate_lengths is not None else None
         common = dict(
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,
@@ -465,6 +491,22 @@ class DeepseekV41Indexer(nn.Module):
                 lengths_output=topk_lengths,
             )
         return selected, candidate_out if is_candidate_source else candidates
+
+
+def _split_prefill_queries(metadata, begin: int, end: int, ratio: int):
+    """Clip a TND query interval and retain the causal KV end for each touched request."""
+    offsets = metadata.query_start_loc_cpu.numpy()[: metadata.num_reqs + 1]
+    first = bisect_right(offsets, begin) - 1
+    stop = bisect_left(offsets, end)
+    reqs = slice(first, stop)
+    starts = metadata.query_start_loc[first : stop + 1]
+    # Only the last request can lose a suffix. Drop it in token coordinates
+    # before compression, since a partial pair changes the residual bit.
+    lengths = metadata.seq_lens[reqs] - (starts[1:] - end).clamp_min(0)
+    local = starts.clamp(begin, end) - begin
+    if ratio == 2:
+        return reqs, local, lengths // 2, lengths % 2
+    return reqs, local, lengths, None
 
 
 def _can_use_fast_indexer_sort(

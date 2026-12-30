@@ -671,3 +671,29 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         assert call.kwargs["config"].n_routed_experts == 128
         assert call.kwargs["is_draft_layer"]
     assert config.model_config.hf_config.n_routed_experts == 384
+
+
+def test_batched_ep8_carries_current_and_next_mixes(monkeypatch):
+    """The delayed mix belongs to the FFN, while attention consumes next_pre."""
+    first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, i) for i in range(2))
+    first.decode_window = object()
+    first.mlp = MagicMock()
+    second.decode_mhc_qkv = object()
+    states = torch.randn(12, 4, 1024, dtype=torch.bfloat16)
+    pre = torch.rand(12, 4)
+    current, future = torch.rand_like(pre), torch.rand_like(pre)
+    post, comb = torch.rand_like(pre), torch.rand(12, 4, 4)
+    mixes = deepseek_v41_module.MHCMixes(current, post, comb)
+    normalized = states[:, 0].contiguous()
+    first._forward_ffn = MagicMock(return_value=(states, normalized, mixes))
+    monkeypatch.setattr(deepseek_v41_module, "can_run_decode_moe", lambda layer, x, *, batched=False: batched)
+    projected = torch.empty(12, 1792)
+    experts = MagicMock(return_value=(states, normalized, post, comb, future, None, None, projected))
+    monkeypatch.setattr(deepseek_v41_module, "decode_experts", experts)
+    state = deepseek_v41_module.DecoderMHCState()
+    residual, delayed = first(torch.arange(12), states, pre, next_layer=second, mhc_state=state)
+    assert residual is states
+    assert delayed is current
+    assert state.attention_inputs[1].pre is future
+    assert state.attention_qkv[0] is projected
+    assert experts.call_args.kwargs["boundary"][0][2] is current

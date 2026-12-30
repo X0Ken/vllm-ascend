@@ -137,16 +137,20 @@ __aicore__ inline void gatherKeysImpl(GM_ADDR keys, GM_ADDR indices, GM_ADDR ct,
   int query = GetBlockIdx() / Per;
   int begin = (GetBlockIdx() % Per) * W;
   int start = query * 512 + begin;
-  int total = gm<int32_t>(seq).GetValue(0);
+  int request = query / 6;
+  ct += request * (cap / 128) * sizeof(int32_t);
+  int total = gm<int32_t>(seq).GetValue(request);
   if (total < 6 || total > cap) total = 6;
-  int end = (total - 5 + query) / Ratio;
+  int end = (total - 5 + query % 6) / Ratio;
   int valid = gm<int32_t>(counts).GetValue(query);
   if (valid <= begin || valid > 512 || valid > end) return;
   int len = valid - begin;
   if (len > W) len = W;
   auto ids = ub<int32_t>(0, W);
-  auto pages = ub<int32_t>(512, 128);
-  auto data = ub<B>(1024, W * 512);
+  // Reserve a full 128K-token page row without overlapping the gathered BF16 keys.
+  constexpr int PageCount = 1024;
+  auto pages = ub<int32_t>(512, PageCount);
+  auto data = ub<B>(512 + PageCount * sizeof(int32_t), W * 512);
   DataCopy(ids, gm<int32_t>(indices)[start], (len + 7) & ~7);
   DataCopyPad(pages, gm<int32_t>(ct), DataCopyExtParams{1, (uint32_t)(cap / 128 * 4), 0, 0, 0},
               DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
@@ -189,6 +193,8 @@ extern "C" __global__ __aicore__ void gatherSelectedKeys(GM_ADDR keys, GM_ADDR i
   else
     gatherKeysImpl<2, 36>(keys, indices, ct, result, seq, counts, cap, physical, stride);
 }
-extern "C" void gather_selected_keys(void* stream, int ratio, int capacity, int cpages, int stride, uint8_t** a) {
-  gatherSelectedKeys<<<36, nullptr, stream>>>(a[9], a[11], a[10], a[12], a[3], a[13], capacity, cpages, stride, ratio);
+extern "C" void gather_selected_keys(void* stream, int tokens, int ratio, int capacity, int cpages, int stride,
+                                     uint8_t** a) {
+  gatherSelectedKeys<<<tokens * 6, nullptr, stream>>>(a[9], a[11], a[10], a[12], a[3], a[13], capacity, cpages, stride,
+                                                      ratio);
 }

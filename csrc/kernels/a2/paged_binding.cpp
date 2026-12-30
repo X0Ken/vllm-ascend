@@ -130,10 +130,10 @@ Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 #include <array>
 #include <climits>
 
-extern "C" void paged_window(void*, int, int, int, int, int, int, uint8_t**);
+extern "C" void paged_window(void*, int, int, int, int, int, int, int, uint8_t**);
 extern "C" void paged_prefix(void*, int, int, int, int, int, int, int, int, uint8_t**);
-extern "C" void paged_sparse(void*, int, int, int, int, int, int, uint8_t**);
-extern "C" void gather_selected_keys(void*, int, int, int, int, uint8_t**);
+extern "C" void paged_sparse(void*, int, int, int, int, int, int, int, uint8_t**);
+extern "C" void gather_selected_keys(void*, int, int, int, int, int, uint8_t**);
 namespace {
 using T = at::Tensor;
 std::tuple<T, std::optional<T>> group(const T& q, const T& kv, const T& sink, const T& seq, const T& pages,
@@ -142,13 +142,16 @@ std::tuple<T, std::optional<T>> group(const T& q, const T& kv, const T& sink, co
                                       const std::optional<T>& cos, const std::optional<T>& sin,
                                       const std::optional<T>& lut, const std::optional<T>& previous) {
   const int64_t tokens = q.size(0);
-  TORCH_CHECK((tokens == 5 || tokens == 6) && q.sizes() == at::IntArrayRef({tokens, 8, 512}));
+  const auto batch = seq.numel();
+  TORCH_CHECK(batch >= 1 && batch <= 16);
+  const int width = tokens / batch;
+  TORCH_CHECK(tokens == width * batch && (width == 5 || width == 6) && q.sizes() == at::IntArrayRef({tokens, 8, 512}));
   TORCH_CHECK(kv.dim() == 4 && kv.size(0) > 0 && kv.size(0) <= INT_MAX / 128 && kv.size(1) == 128 && kv.size(2) == 1 &&
               kv.size(3) == 512 && kv.device() == q.device() && kv.scalar_type() == at::kBFloat16 &&
               kv.stride(3) == 1 && kv.stride(1) == 512 && kv.stride(0) >= 65536 && kv.stride(0) <= INT_MAX &&
               kv.stride(0) % 16 == 0);
-  TORCH_CHECK(sink.sizes() == at::IntArrayRef({8}) && seq.numel() == 1);
-  TORCH_CHECK(pages.dim() == 2 && pages.size(0) == 1 && pages.size(1) > 0 && pages.size(1) <= INT_MAX / 128);
+  TORCH_CHECK(sink.sizes() == at::IntArrayRef({8}));
+  TORCH_CHECK(pages.dim() == 2 && pages.size(0) == batch && pages.size(1) > 0 && pages.size(1) <= INT_MAX / 128);
   auto checked = [&](const T& z, at::ScalarType dtype) {
     TORCH_CHECK(z.device() == q.device() && z.scalar_type() == dtype && z.is_contiguous());
     return static_cast<uint8_t*>(z.data_ptr());
@@ -167,13 +170,14 @@ std::tuple<T, std::optional<T>> group(const T& q, const T& kv, const T& sink, co
   const int capacity = pages.size(1) * 128, physical = kv.size(0), windowStride = kv.stride(0);
   int cpages = 0, stride = 0;
   if (ratio) {
-    TORCH_CHECK(tokens == 6 && (ratio == 1 || ratio == 2));
+    TORCH_CHECK(width == 6 && (batch == 1 || indices.has_value()) && (ratio == 1 || ratio == 2));
     const auto& z = *cmp;
     TORCH_CHECK(z.dim() == 4 && z.size(0) > 0 && z.size(0) <= INT_MAX / 128 && z.size(1) == 128 / ratio &&
                 z.size(2) == 1 && z.size(3) == 512 && z.stride(3) == 1 && z.stride(1) == 512 &&
                 z.stride(0) >= 512 * 128 / ratio && z.stride(0) <= INT_MAX && z.stride(0) % 16 == 0 &&
                 z.device() == q.device() && z.scalar_type() == at::kBFloat16);
-    TORCH_CHECK(cmp_pages->dim() == 2 && cmp_pages->size(0) == 1 && cmp_pages->size(1) >= pages.size(1));
+    TORCH_CHECK(cmp_pages->dim() == 2 && cmp_pages->size(0) == batch && cmp_pages->size(1) >= pages.size(1) &&
+                (batch == 1 || cmp_pages->size(1) == pages.size(1)));
     cpages = z.size(0);
     stride = z.stride(0);
     args[9] = static_cast<uint8_t*>(z.data_ptr());
@@ -185,16 +189,16 @@ std::tuple<T, std::optional<T>> group(const T& q, const T& kv, const T& sink, co
   TORCH_CHECK(sparse || !previous);
   T gathered;
   if (sparse) {
-    TORCH_CHECK(ratio != 0 && capacity <= 16384 && indices->sizes() == at::IntArrayRef({6, 512}) &&
-                lengths->numel() == 6);
+    TORCH_CHECK(ratio != 0 && capacity <= 131072 && indices->sizes() == at::IntArrayRef({tokens, 512}) &&
+                lengths->numel() == tokens);
     args[11] = checked(*indices, at::kInt);
     if (previous) {
-      TORCH_CHECK(previous->sizes() == at::IntArrayRef({6, 512, 512}));
+      TORCH_CHECK(previous->sizes() == at::IntArrayRef({tokens, 512, 512}));
       args[12] = checked(*previous, at::kBFloat16);
       TORCH_CHECK(reinterpret_cast<uintptr_t>(args[12]) % 32 == 0);
       args[11] = nullptr;  // Reuse only the selected keys. Scores and SWA are per layer.
     } else {
-      gathered = at::empty({6, 512, 512}, q.options());
+      gathered = at::empty({tokens, 512, 512}, q.options());
       args[12] = static_cast<uint8_t*>(gathered.data_ptr());
     }
     args[13] = checked(*lengths, at::kInt);
@@ -225,12 +229,12 @@ std::tuple<T, std::optional<T>> group(const T& q, const T& kv, const T& sink, co
       .SetCustomHandler([=]() {
         auto ptrs = args;
         if (sparse) {
-          if (ptrs[11]) gather_selected_keys(stream, ratio, capacity, cpages, stride, ptrs.data());
-          paged_sparse(stream, ratio, capacity, physical, windowStride, cs, ss, ptrs.data());
+          if (ptrs[11]) gather_selected_keys(stream, tokens, ratio, capacity, cpages, stride, ptrs.data());
+          paged_sparse(stream, tokens, ratio, capacity, physical, windowStride, cs, ss, ptrs.data());
         } else if (ratio) {
           paged_prefix(stream, ratio, capacity, physical, windowStride, cpages, stride, cs, ss, ptrs.data());
         } else
-          paged_window(stream, tokens, capacity, physical, windowStride, cs, ss, ptrs.data());
+          paged_window(stream, tokens, width, capacity, physical, windowStride, cs, ss, ptrs.data());
         return 0;
       });
   cmd.Run();

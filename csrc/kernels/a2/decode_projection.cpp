@@ -122,10 +122,15 @@ OR OTHER DEALINGS IN THE WORK.
 Adapted from https://github.com/chiro2001/dsv41-910-latency
 Revision c5d9d80a5d160e7ec4d0c06124ad5917c34aa3b1
 */
+#include "decode_tile.h"
 #include "decode_projection.h"
 extern "C" __global__ __aicore__ void bf16DecodeProjection(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t rows, int down) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-  uint32_t id = GetBlockIdx();
+  const auto tile = down ? DecodeTile::get<20, false>(rows) : DecodeTile::get<16, false>(rows);
+  const int id = tile.stripe, start = tile.start;
+  rows = tile.rows;
+  x += start * (down ? 1024 : 4096) * sizeof(bfloat16_t);
+  y += start * (down ? 5120 : 1024) * sizeof(bfloat16_t);
   if (down)
     OutputProjection<true>().stripe<256>(x, w, y, rows, 0, id * 256);
   else
@@ -133,5 +138,5 @@ extern "C" __global__ __aicore__ void bf16DecodeProjection(GM_ADDR x, GM_ADDR w,
 }
 extern "C" void decode_projection(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t rows, bool down) {
   uint32_t blocks = down ? 20 : 16;
-  bf16DecodeProjection<<<blocks, nullptr, stream>>>(x, w, y, rows, down);
+  bf16DecodeProjection<<<blocks*((rows + 15) / 16), nullptr, stream>>>(x, w, y, rows, down);
 }
