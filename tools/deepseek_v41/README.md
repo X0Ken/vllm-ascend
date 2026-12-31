@@ -24,7 +24,7 @@ Select the PGO image for the PGO-only run. The MoE range mask has its own
 ## Current image with vLLM 0.36.0
 
 Build the root Dockerfile from this checkout. It pins vLLM 0.36.0 and applies
-patches 01, 02, 05 and 06. The upstream renderer now preserves token IDs and
+patches 01, 02, 05, 06 and 07. The upstream renderer now preserves token IDs and
 the incremental decoder selects a short prompt tail. Patch 06 keeps grounding
 markers in assistant tool arguments consistent with the 1214 encoder.
 
@@ -33,6 +33,20 @@ Run both checks inside the image with a trusted 1214 model mounted at `/model`.
 ```bash
 python3 tools/deepseek_v41/check_control_spans.py /model
 python3 tools/deepseek_v41/check_prompt_cpu.py /model
+```
+
+Patch 07 backports [vLLM #69671](https://github.com/vllm-project/vllm/pull/69671)
+to the Rust frontend. It lets `/v1/responses` preserve text and images in
+`function_call_output.output`. Use `input_image` with `image_url` for each
+image. Remove patch 07 from the build once the pinned vLLM includes
+`57dbcd0102fb487db0a337ee35ef5a261b60bf9d`.
+
+To test a running Rust frontend, run the following in the server container
+with its existing `VLLM_API_KEY`. Set the port and model to the served values.
+The check sends text, an image, and a mixed tool result and verifies the colors.
+
+```bash
+python3 tools/deepseek_v41/check_responses_tool_images.py --port 8900 --model dsv41
 ```
 
 The control span and long prompt recipes below use vLLM 0.34.0. Use the original checkout
